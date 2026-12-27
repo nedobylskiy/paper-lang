@@ -1,6 +1,7 @@
 import { intRange, Int, managed, Managed, Type, u8 } from "./hir.js";
-import { MFunction, MProgram, Op, Value } from "./mir.js";
-import { NativeMemory, recordLayout, sequenceLayout } from "./native-memory.js";
+import { Address, Domain, MFunction, MProgram, Op, Value } from "./mir.js";
+import { bytesOf, NativeMemory, recordLayout, sequenceLayout } from "./native-memory.js";
+import { managers, memoryAbiVersion, memoryCounters } from "./memory-contract.js";
 import { Span } from "./syntax.js";
 
 export const target = "x86_64-unknown-linux-gnu";
@@ -13,7 +14,7 @@ function llvmType(type: Type): string {
     case "void": return "void";
     case "array": return "[" + type.length + " x " + llvmType(type.element) + "]";
     case "struct": return recordLayout(type);
-    case "class": case "dynamic": case "string": return "ptr";
+    case "class": case "dynamic": case "string": case "manager": return "ptr";
   }
 }
 
@@ -35,8 +36,10 @@ class LLVM {
   readonly memory: NativeMemory;
 
   constructor(private readonly program: MProgram) {
-    this.memory = new NativeMemory(program.structs, llvmType, this.declarations);
+    this.memory = new NativeMemory(program.structs, llvmType, this.declarations, program.domains);
   }
+
+  get domains(): boolean { return this.program.domains; }
 
   string(text: string): { name: string; size: number } {
     const existing = this.strings.get(text);
@@ -58,7 +61,7 @@ class LLVM {
     const functions = program.functions.map(fn => new FunctionLLVM(this, fn).run());
     const runtime = this.memory.definitions();
     const main = program.functions[program.entry];
-    const fn = "@paper.fn." + main.id + "()";
+    const fn = "@paper.fn." + main.id + (program.domains ? "(ptr null)" : "()");
     const wrapper = main.result.kind === "void"
       ? "define i32 @main() {\n  call void " + fn + "\n  ret i32 0\n}"
       : "define i32 @main() {\n  %status = call i32 " + fn + "\n  ret i32 %status\n}";
@@ -68,22 +71,28 @@ class LLVM {
   }
 }
 
+interface BufferAddress { handle: string; home: string; offset: string; direct: boolean }
+
 class FunctionLLVM {
   private readonly lines: string[] = [];
   private readonly inline = new Map<number, string>();
+  private readonly mapped = new Map<number, BufferAddress>();
+  private readonly stack: string[] = [];
+  private readonly scratchSlots = new Map<string, string>();
   private next = 0;
 
   constructor(private readonly module: LLVM, private readonly fn: MFunction) {}
 
   run(): string {
-    const params = this.fn.params.map(value => this.typed(value)).join(", ");
-    this.lines.push("define internal " + llvmType(this.fn.result) + " @paper.fn." + this.fn.id + "(" + params + ") {");
+    const params = this.fn.params.map(value => this.typed(value));
+    if (this.module.domains) params.unshift("ptr %paper.ambient");
+    this.lines.push("define internal " + llvmType(this.fn.result) + " @paper.fn." + this.fn.id + "(" + params.join(", ") + ") {");
     for (const block of this.fn.blocks) {
       this.lines.push("bb" + block.id + ":");
       if (block.id === 0) {
         for (const slot of this.fn.slots) {
           this.emit(this.reg(slot) + " = alloca " + llvmType(slot.type));
-          if (managed(slot.type)) this.emit("store ptr null, ptr " + this.reg(slot));
+          if (managed(slot.type) || slot.type.kind === "manager") this.emit("store ptr null, ptr " + this.reg(slot));
         }
       }
       for (const op of block.ops) this.operation(op);
@@ -98,6 +107,7 @@ class FunctionLLVM {
       }
     }
     this.lines.push("}");
+    this.lines.splice(2, 0, ...this.stack);
     return this.lines.join("\n");
   }
 
@@ -124,16 +134,47 @@ class FunctionLLVM {
   private operation(op: Op): void {
     switch (op.kind) {
       case "lifetime": break;
+      case "domain.enter": case "domain.leave": break;
+      case "domain.open": {
+        const budget = op.budget ? this.reg(op.budget) : "0";
+        const policy = op.exportable ? this.reg(op.exportable) : "true";
+        this.emit(this.reg(op.out) + " = call ptr @paper_domain_open(i32 " + memoryAbiVersion + ", i32 "
+          + managers[op.manager].id + ", i64 " + budget + ", i1 zeroext " + policy + ", ptr " + this.site(op.at) + ")");
+        break;
+      }
+      case "domain.close": {
+        const token = this.tmp();
+        this.emit(token + " = load ptr, ptr " + this.reg(op.place));
+        this.emit("call void @paper_domain_close(ptr " + token + ", ptr " + this.site(op.at) + ")");
+        this.emit("store ptr null, ptr " + this.reg(op.place));
+        break;
+      }
+      case "domain.counter":
+        this.emit(this.reg(op.out) + " = call i64 @paper_domain_counter(" + this.typed(op.manager) + ", i32 "
+          + memoryCounters[op.counter] + ", ptr " + this.site(op.at) + ")");
+        break;
+      case "domain.check":
+        if (this.module.domains) {
+          this.emit("call void @paper_domain_require(" + this.typed(op.value) + ", ptr "
+            + this.domain(op.expected) + ", ptr " + this.site(op.at) + ")");
+        }
+        break;
       case "allocate":
-        this.allocate(op.out, op.out.type as Managed, op.count ?? 0, op.at);
+        this.allocate(op.out, op.out.type as Managed, op.domain, op.count ?? 0, op.at);
         break;
       case "text": {
         const literal = this.module.string(op.text);
         const length = literal.size - 1;
-        this.allocate(op.out, op.out.type as Managed, length, op.at);
+        this.allocate(op.out, op.out.type as Managed, op.domain, length, op.at);
         if (length) {
-          const bytes = this.buffer(this.reg(op.out));
-          this.emit("call void @llvm.memcpy.p0.p0.i64(ptr " + bytes + ", ptr " + literal.name + ", i64 " + length + ", i1 false)");
+          if (this.module.domains) {
+            const data = this.bufferAddress(this.reg(op.out), "0");
+            this.emit("call void @paper_buffer_write(" + this.bufferArgs(data) + ", ptr " + literal.name
+              + ", i64 " + length + ", ptr " + this.site(op.at) + ")");
+          } else {
+            const bytes = this.buffer(this.reg(op.out));
+            this.emit("call void @llvm.memcpy.p0.p0.i64(ptr " + bytes + ", ptr " + literal.name + ", i64 " + length + ", i1 false)");
+          }
           this.emit("store i64 " + length + ", ptr " + this.reg(op.out));
         }
         break;
@@ -145,20 +186,29 @@ class FunctionLLVM {
         this.module.memory.useSequence();
         const slot = this.tmp();
         const size = this.module.memory.elementSize(op.value.type);
-        this.emit(slot + " = call ptr @paper.sequence.push(" + this.typed(op.base)
-          + ", i64 " + size + ", " + this.allocationMessage(op.at) + ")");
-        this.emit("store " + this.typed(op.value) + ", ptr " + slot);
+        if (this.module.domains) {
+          this.emit(slot + " = call i64 @paper_sequence_push(" + this.typed(op.base)
+            + ", i64 " + size + ", ptr " + this.site(op.at) + ")");
+          const offset = this.scale(slot, size);
+          this.mappedStore(this.bufferAddress(this.reg(op.base), offset), op.value.type, this.reg(op.value), op.at);
+        } else {
+          this.emit(slot + " = call ptr @paper.sequence.push(" + this.typed(op.base)
+            + ", i64 " + size + ", " + this.allocationMessage(op.at) + ")");
+          this.emit("store " + this.typed(op.value) + ", ptr " + slot);
+        }
         break;
       }
-      case "copy":
+      case "copy": {
+        const destination = this.module.domains
+          ? "ptr " + this.domain(op.domain) + ", ptr " + this.site(op.at) : this.allocationMessage(op.at);
         this.emit(this.reg(op.out) + " = call ptr " + this.module.memory.copy(op.out.type as Managed)
-          + "(" + this.typed(op.value) + ", " + this.allocationMessage(op.at) + ")");
+          + "(" + this.typed(op.value) + ", " + destination + ")");
         break;
+      }
       case "drop": {
-        const pointer = this.reg(op.place);
         const value = this.tmp();
-        this.emit(value + " = load ptr, ptr " + pointer);
-        this.emit("store ptr null, ptr " + pointer);
+        this.load(op.place, value, op.at);
+        this.store(op.place, "null", op.at);
         this.emit("call void " + this.module.memory.drop(op.place.type as Managed) + "(ptr " + value + ")");
         break;
       }
@@ -169,24 +219,30 @@ class FunctionLLVM {
         this.inline.set(op.out.id, "zeroinitializer");
         break;
       case "load":
-        this.emit(this.reg(op.out) + " = load " + llvmType(op.out.type) + ", ptr " + this.reg(op.from));
+        this.load(op.from, this.reg(op.out), op.at);
         break;
       case "store": {
         const type = op.value.type;
-        if ((type.kind === "array" || type.kind === "struct") && this.reg(op.value) === "zeroinitializer") {
+        if (!this.mapped.has(op.to.id) && (type.kind === "array" || type.kind === "struct") && this.reg(op.value) === "zeroinitializer") {
           this.module.declarations.add("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)");
           const bytes = "ptrtoint (ptr getelementptr (" + llvmType(type) + ", ptr null, i64 1) to i64)";
           this.emit("call void @llvm.memset.p0.i64(ptr " + this.reg(op.to) + ", i8 0, i64 " + bytes + ", i1 false)");
         } else {
-          this.emit("store " + this.typed(op.value) + ", ptr " + this.reg(op.to));
+          this.store(op.to, this.reg(op.value), op.at);
         }
         break;
       }
       case "field": {
         const type = op.base.type;
         if (type.kind !== "struct" && type.kind !== "class") throw new Error("expected record MIR base");
-        this.emit(this.reg(op.out) + " = getelementptr " + recordLayout(type) + ", ptr " + this.reg(op.base)
-          + ", i32 0, i32 " + op.field);
+        const layout = recordLayout(type);
+        const mapped = this.mapped.get(op.base.id);
+        if (mapped) {
+          const field = "ptrtoint (ptr getelementptr (" + layout + ", ptr null, i32 0, i32 " + op.field + ") to i64)";
+          this.mapped.set(op.out.id, { ...mapped, offset: this.sum(mapped.offset, field) });
+        } else {
+          this.emit(this.reg(op.out) + " = getelementptr " + layout + ", ptr " + this.reg(op.base) + ", i32 0, i32 " + op.field);
+        }
         break;
       }
       case "index": {
@@ -194,15 +250,22 @@ class FunctionLLVM {
         const invalid = this.tmp();
         const base = this.reg(op.base);
         let length = String(op.length);
+        const mapped = this.mapped.get(op.base.id);
         if (op.length === undefined) {
           length = this.tmp();
           this.emit(length + " = load i64, ptr " + base);
         }
         this.emit(invalid + " = icmp uge i64 " + index + ", " + length);
         this.guard(invalid, op.at, "array index out of bounds");
-        if (op.length === undefined) {
+        if (op.length === undefined && this.module.domains) {
+          const offset = this.scale(index, this.module.memory.elementSize(op.out.type));
+          this.mapped.set(op.out.id, this.bufferAddress(base, offset, op.direct));
+        } else if (op.length === undefined) {
           const data = this.buffer(base);
           this.emit(this.reg(op.out) + " = getelementptr " + llvmType(op.out.type) + ", ptr " + data + ", i64 " + index);
+        } else if (mapped) {
+          const relative = this.scale(index, bytesOf(llvmType(op.out.type)));
+          this.mapped.set(op.out.id, { ...mapped, offset: this.sum(mapped.offset, relative) });
         } else {
           this.emit(this.reg(op.out) + " = getelementptr " + llvmType(op.base.type) + ", ptr " + base + ", i64 0, i64 " + index);
         }
@@ -233,14 +296,111 @@ class FunctionLLVM {
     return "ptr " + message.name + ", i64 " + (message.size - 1);
   }
 
-  private allocate(out: Value, type: Managed, capacity: number, at: Span): void {
+  private site(at: Span): string {
+    return this.module.string(at.file + ":" + at.line + ":" + at.column).name;
+  }
+
+  private domain(domain: Domain): string {
+    if (domain.kind === "ambient") return "%paper.ambient";
+    if (domain.kind === "manager") return this.reg(domain.value);
+    return this.ownerDomain(this.reg(domain.value));
+  }
+
+  private ownerDomain(pointer: string): string {
+    const home = this.tmp();
+    this.emit(home + " = call ptr @paper_domain_of(ptr " + pointer + ")");
+    return home;
+  }
+
+  private allocate(out: Value, type: Managed, domain: Domain, capacity: number, at: Span): void {
     const allocator = this.module.memory.allocate(type);
     const size = type.kind === "class"
       ? this.module.memory.classSize(type)
       : this.module.memory.elementSize(type.kind === "string" ? u8 : type.element);
     const count = type.kind === "class" ? 1 : capacity;
-    this.emit(this.reg(out) + " = call ptr " + allocator + "(i64 " + count + ", i64 " + size + ", "
-      + this.allocationMessage(at) + ")");
+    let args: string;
+    if (this.module.domains) {
+      const capacity = type.kind === "class" ? "" : "i64 " + count + ", ";
+      args = "ptr " + this.domain(domain) + ", " + capacity + "i64 " + size + ", ptr " + this.site(at);
+    } else {
+      args = "i64 " + count + ", i64 " + size + ", " + this.allocationMessage(at);
+    }
+    this.emit(this.reg(out) + " = call ptr " + allocator + "(" + args + ")");
+  }
+
+  private scale(index: string, stride: string): string {
+    const offset = this.tmp();
+    this.emit(offset + " = mul i64 " + index + ", " + stride);
+    return offset;
+  }
+
+  private sum(offset: string, relative: string): string {
+    const projected = this.tmp();
+    this.emit(projected + " = add i64 " + offset + ", " + relative);
+    return projected;
+  }
+
+  private bufferAddress(base: string, offset: string, direct = false): BufferAddress {
+    const slot = this.tmp();
+    const handle = this.tmp();
+    this.emit(slot + " = getelementptr " + sequenceLayout + ", ptr " + base + ", i32 0, i32 2");
+    this.emit(handle + " = load i64, ptr " + slot);
+    return { handle, home: this.ownerDomain(base), offset, direct };
+  }
+
+  private bufferArgs(address: BufferAddress): string {
+    return "i64 " + address.handle + ", ptr " + address.home + ", i64 " + address.offset;
+  }
+
+  private scratch(type: Type): string {
+    const layout = llvmType(type);
+    const existing = this.scratchSlots.get(layout);
+    if (existing) return existing;
+    const name = this.tmp();
+    this.stack.push("  " + name + " = alloca " + layout);
+    this.scratchSlots.set(layout, name);
+    return name;
+  }
+
+  private direct(address: BufferAddress, type: Type, at: Span): string {
+    const pointer = this.tmp();
+    this.emit(pointer + " = call ptr @paper_buffer_direct(" + this.bufferArgs(address)
+      + ", i64 " + bytesOf(llvmType(type)) + ", ptr " + this.site(at) + ")");
+    return pointer;
+  }
+
+  private load(address: Address, out: string, at: Span): void {
+    const type = llvmType(address.type);
+    const mapped = this.mapped.get(address.id);
+    if (!mapped) {
+      this.emit(out + " = load " + type + ", ptr " + this.reg(address));
+    } else if (mapped.direct) {
+      const pointer = this.direct(mapped, address.type, at);
+      this.emit(out + " = load " + type + ", ptr " + pointer + ", align 1");
+    } else {
+      const scratch = this.scratch(address.type);
+      this.emit("call void @paper_buffer_read(" + this.bufferArgs(mapped) + ", ptr " + scratch
+        + ", i64 " + bytesOf(type) + ", ptr " + this.site(at) + ")");
+      this.emit(out + " = load " + type + ", ptr " + scratch);
+    }
+  }
+
+  private mappedStore(mapped: BufferAddress, type: Type, value: string, at: Span): void {
+    if (mapped.direct) {
+      const pointer = this.direct(mapped, type, at);
+      this.emit("store " + llvmType(type) + " " + value + ", ptr " + pointer + ", align 1");
+    } else {
+      const scratch = this.scratch(type);
+      this.emit("store " + llvmType(type) + " " + value + ", ptr " + scratch);
+      this.emit("call void @paper_buffer_write(" + this.bufferArgs(mapped) + ", ptr " + scratch
+        + ", i64 " + bytesOf(llvmType(type)) + ", ptr " + this.site(at) + ")");
+    }
+  }
+
+  private store(address: Address, value: string, at: Span): void {
+    const mapped = this.mapped.get(address.id);
+    if (mapped) this.mappedStore(mapped, address.type, value, at);
+    else this.emit("store " + llvmType(address.type) + " " + value + ", ptr " + this.reg(address));
   }
 
   private buffer(base: string): string {
@@ -355,7 +515,9 @@ class FunctionLLVM {
     if (typeof op.callee === "number") {
       const result = op.out ? this.reg(op.out) + " = " : "";
       const type = op.out ? llvmType(op.out.type) : "void";
-      this.emit(result + "call " + type + " @paper.fn." + op.callee + "(" + op.args.map(arg => this.typed(arg)).join(", ") + ")");
+      const args = op.args.map(arg => this.typed(arg));
+      if (this.module.domains) args.unshift("ptr " + this.domain(op.domain));
+      this.emit(result + "call " + type + " @paper.fn." + op.callee + "(" + args.join(", ") + ")");
       return;
     }
     const value = op.args[0];
@@ -375,6 +537,10 @@ class FunctionLLVM {
       return;
     }
     if (type.kind === "string") {
+      if (this.module.domains) {
+        this.emit("call void @paper_sequence_print(" + this.typed(value) + ", ptr " + this.site(op.at) + ")");
+        return;
+      }
       this.module.declarations.add("@stdout = external global ptr");
       this.module.declarations.add("declare i64 @fwrite(ptr, i64, i64, ptr)");
       this.module.declarations.add("declare i32 @putchar(i32)");

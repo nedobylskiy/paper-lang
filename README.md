@@ -36,7 +36,7 @@ Paper is **not** a JavaScript runtime or a promise of full TypeScript source com
 
 - [Paper Language and Runtime Specification (draft 0.1)](docs/SPECIFICATION.md)
 
-The specification describes the full language and its roadmap. This repository implements the Stage A native compiler baseline and the Stage B prototype for ownership and deterministic destruction.
+The specification describes the full language and its roadmap. This repository includes the Stage A compiler baseline, Stage B ownership and deterministic destruction, and the Stage C memory-domain prototype.
 
 ## Quick start
 
@@ -71,11 +71,26 @@ npm run paper -- build examples/points.paper -O2 -o points
 - A managed parameter borrows by default. Write `move value: T` for a consuming parameter. The compiler infers exclusive access from writes and from calls to functions that require exclusive access. Alias lifetimes follow their last use along the control-flow graph. Conflict checks operate on whole owners, including their projections. Borrowed returns, moves out of fields or array elements, cyclic owned type layouts and custom constructors are outside this prototype.
 - A class can define `drop(): void` with access to `this`. On scope exit, live owners are dropped in reverse declaration order, followed by any consuming parameters in reverse parameter order. A class runs `drop()` before dropping its owned fields in reverse declaration order. Arrays drop owned elements from last to first. Reassignment drops the previous owner after evaluating the replacement. Return, break and continue run cleanup for exited scopes. Panic terminates the process with a source diagnostic and status 1.
 
-The [ownership example](examples/ownership.paper) shows borrowed access, deep copying, transfer to a consuming function and destruction of nested allocations. Later stages cover programmable memory domains, asynchronous execution and persistence.
+The [ownership example](examples/ownership.paper) shows borrowed access, deep copying, transfer to a consuming function and destruction of nested allocations.
+
+## Memory domains
+
+Declare a manager with an inferred `const` and select it with `memory (manager) { ... }`. New class instances, strings and dynamic arrays allocated in the block or in functions called from it belong to that manager instance. Nested blocks select their own context and restore the enclosing context on exit. Each manager outlives its selected blocks and closes when its binding goes out of scope. Programs that use no explicit managers continue to use the default heap.
+
+- `new HeapMemory()` allocates stable storage and reclaims it as owners are dropped.
+- `new ArenaMemory()` allocates storage in segments. It runs destructors on scope exit and reclaims the segments when the manager closes.
+- `new OpaqueMemory()` accesses collection buffers through domain-checked generational handles.
+- `new TieredMemory(budget)` takes a `usize` budget in bytes. It keeps class storage and collection headers in RAM and backs collection buffers with a temporary file. The runtime keeps a bounded cache of 4 KiB pages and writes dirty pages before eviction. Active buffers keep the same handles when their pages move. Each constructor accepts a trailing Boolean that controls cross-domain deep copies and defaults to `true`.
+
+Owned graphs stay within one domain. Independent instances of the same manager type are separate domains. A `move` across domains is rejected. A `copy` in an owning assignment uses the destination's domain, including for fields and array insertion. A `return copy ...` uses the caller's allocation context. Temporary borrows and scalar observations can cross domains while their owners remain live. A manager's export flag governs deep copies to other domains.
+
+The compiler emits direct buffer accesses for statically known heap and arena domains, and uses checked bulk access for opaque or dynamically selected domains. The [native runtime](runtime/memory.h) validates the memory ABI version, domain membership, handle generation and byte bounds. The tiered budget covers tracked manager metadata, live handle entries, resident pages, direct allocations and bulk-copy scratch. Process RSS also includes the stack, allocator overhead, the global handle table's spare capacity and OS page cache. The prototype uses synchronous local managers and temporary backing files. User-defined managers, whole-domain transfer, concurrent relocation and persistent reopening are later work.
+
+The counters `memoryResident`, `memoryPeak`, `memoryLogical`, `memoryFaults`, `memoryEvictions`, `memoryReadBytes`, `memoryWriteBytes` and `memoryBudget` take a manager binding. For a runnable example, use `npm run paper -- run examples/domains.paper -O2`. Native builds link the runtime automatically. When linking emitted LLVM text or bitcode yourself, include `runtime/memory.c`, for example `clang domains.bc runtime/memory.c -lm -o domains`.
 
 ## Examples and benchmarks
 
-The [examples](examples/) cover arithmetic and control flow, structs and fixed arrays, and named module imports.
+The [examples](examples/) cover arithmetic, structs and arrays, modules, ownership and memory domains.
 
 ```sh
 npm test
@@ -83,4 +98,4 @@ npm run bench
 npm run bench -- 5
 ```
 
-The [benchmark runner](benchmarks/run.mjs) builds each program once at `-O0` and once at `-O2`. It validates each run and reports the median wall-clock time, including process startup and stdout capture. The default is three runs per build. Workloads are recursive Fibonacci at 36, a spigot calculation of π to 1,000 digits after the decimal point, and multiplication of two 192 × 192 integer matrices. The runner compares π with a fixed-point BigInt implementation of Machin’s formula and checks the matrix sum using a factorized reference formula.
+The [benchmark runner](benchmarks/run.mjs) builds each program once at `-O0` and once at `-O2`. It validates each run and reports the median wall-clock time, including process startup and stdout capture. The default is three runs per build. Workloads include recursive Fibonacci at 36, π to 1,000 decimal places, two 192 × 192 integer matrices, and a checksum over 16,384 integers in all four memory managers. The memory benchmark verifies the same checksum on every manager and reports managed peak RAM, page faults and evictions for a 16 KiB tiered budget.

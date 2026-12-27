@@ -1,5 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
+import { managerKind, ManagerKind, managers, memoryCounters, MemoryCounter } from "./memory-contract.js";
 import { Block, Decl, Expr, Func, PaperError, parse, Span, Stmt, Struct, TypeSyntax } from "./syntax.js";
 
 export type Int = { kind: "int"; name: string; bits: number; signed: boolean };
@@ -8,9 +9,11 @@ export type Numeric = Int | Float;
 export type RecordKind = { kind: "struct"; id: number; name: string } | { kind: "class"; id: number; name: string };
 export type Sequence = { kind: "dynamic"; element: Type } | { kind: "string" };
 export type Managed = Extract<RecordKind, { kind: "class" }> | Sequence;
+export type ManagerType = { kind: "manager"; manager: ManagerKind };
+export type StaticDomain = number | "ambient" | "borrowed";
 export type Type = Numeric | { kind: "bool" | "void" }
   | { kind: "array"; element: Type; length: number }
-  | RecordKind | Sequence;
+  | RecordKind | Sequence | ManagerType;
 
 export const bool: Type = { kind: "bool" };
 export const unit: Type = { kind: "void" };
@@ -49,6 +52,7 @@ export function typeName(t: Type): string {
     case "float": return "f" + t.bits;
     case "array": return typeName(t.element) + "[" + t.length + "]";
     case "dynamic": return typeName(t.element) + "[]";
+    case "manager": return t.manager;
     default: return t.kind;
   }
 }
@@ -64,6 +68,7 @@ export function intRange(t: Int): [bigint, bigint] {
 export interface Local {
   id: number; name: string; type: Type; mutable: boolean; at: Span;
   storage: "value" | "owner" | "parameter" | "alias"; root: number;
+  domain?: StaticDomain;
 }
 export interface RecordType {
   type: RecordKind;
@@ -80,12 +85,13 @@ export interface HFunction {
   body: HBlock;
   falls: boolean;
 }
-export interface HProgram { structs: RecordType[]; functions: HFunction[]; entry: number }
+export interface HProgram { structs: RecordType[]; functions: HFunction[]; entry: number; domains: boolean }
 export interface HBlock { kind: "block"; at: Span; body: HStmt[]; falls: boolean }
 export type HStmt = HBlock | ({ at: Span; falls: boolean } & (
   | { kind: "local"; local: Local; init?: HExpr }
   | { kind: "if"; test: HExpr; yes: HBlock; no?: HBlock }
   | { kind: "loop"; init?: HStmt; test?: HExpr; step?: HStmt; body: HBlock }
+  | { kind: "memory"; manager: Local; body: HBlock }
   | { kind: "return"; value?: HExpr }
   | { kind: "break" | "continue" }
   | { kind: "assign"; target: Place; op: string; value: HExpr }
@@ -96,7 +102,7 @@ export type Place = { type: Type; at: Span } & (
   | { kind: "local"; local: Local }
   | { kind: "projection"; base: Place; projection: Projection }
 );
-export type HExpr = { type: Type; at: Span } & (
+export type HExpr = { type: Type; at: Span; domain?: StaticDomain } & (
   | { kind: "literal"; value: string | number | boolean }
   | { kind: "zero" }
   | { kind: "local"; local: Local }
@@ -109,6 +115,8 @@ export type HExpr = { type: Type; at: Span } & (
   | { kind: "copy"; value: HExpr }
   | { kind: "text"; text: string }
   | { kind: "length"; base: HExpr }
+  | { kind: "manager"; budget?: HExpr; exportable?: HExpr }
+  | { kind: "counter"; manager: Local; counter: MemoryCounter }
   | { kind: "push"; base: HExpr; value: HExpr }
   | { kind: "aggregate"; items: { index: number; value: HExpr }[] }
   | { kind: "projection"; base: HExpr; projection: Projection }
@@ -135,7 +143,7 @@ interface FunctionSymbol {
   state: State; checked?: HFunction;
 }
 type State = "new" | "active" | "done";
-const intrinsics = new Set(["zero", "print", "writeByte"]);
+const intrinsics = new Set(["zero", "print", "writeByte", ...Object.keys(memoryCounters)]);
 const maxValueBytes = 1024 * 1024;
 
 function fail(at: Span, message: string): never { throw new PaperError(at, message); }
@@ -150,6 +158,7 @@ class Checker {
   readonly records: RecordSymbol[] = [];
   readonly functions: FunctionSymbol[] = [];
   private readonly modules = new Map<string, Module>();
+  domains = false;
 
   check(file: string): HProgram {
     const entryModule = this.load(file);
@@ -162,7 +171,7 @@ class Checker {
     if (entry.params.length || ![unit, i32].some(t => sameType(entry.result!, t))) {
       fail(entry.syntax.at, "main must take no parameters and return void or i32");
     }
-    return { structs: this.records.map(symbol => symbol.record),
+    return { structs: this.records.map(symbol => symbol.record), domains: this.domains,
       functions: this.functions.map(symbol => symbol.checked!), entry: entry.id };
   }
 
@@ -216,7 +225,9 @@ class Checker {
   }
 
   private bind(module: Module, name: string, symbol: Symbol, at: Span): void {
-    if (module.names.has(name) || builtTypes.has(name) || intrinsics.has(name)) fail(at, "duplicate or reserved name '" + name + "'");
+    if (module.names.has(name) || builtTypes.has(name) || intrinsics.has(name) || managerKind(name)) {
+      fail(at, "duplicate or reserved name '" + name + "'");
+    }
     module.names.set(name, symbol);
   }
 
@@ -293,7 +304,8 @@ class Checker {
       names.add(param.name);
       const type = this.type(symbol.module, param.type);
       const storage = managed(type) ? (param.moved ? "owner" : "parameter") : "value";
-      return { at: param.at, root: id, id, name: param.name, type, storage, mutable: false };
+      const domain = managed(type) ? (param.moved ? "ambient" : "borrowed") : undefined;
+      return { at: param.at, root: id, id, name: param.name, type, storage, domain, mutable: false };
     });
     if (!auto(symbol.syntax.result)) symbol.result = this.type(symbol.module, symbol.syntax.result!, true);
   }
@@ -349,6 +361,7 @@ class BodyChecker {
   private nextLocal: number;
   private result?: Type;
   private loop = 0;
+  private ambient: StaticDomain = "ambient";
 
   constructor(private readonly checker: Checker, private readonly symbol: FunctionSymbol) {
     this.nextLocal = symbol.params.length;
@@ -397,18 +410,26 @@ class BodyChecker {
         const scope = this.scope[this.scope.length - 1];
         if (scope.has(node.name) || intrinsics.has(node.name)) fail(at, "duplicate or reserved local '" + node.name + "'");
         const annotation = auto(node.annotation) ? undefined : this.checker.type(this.symbol.module, node.annotation!);
-        const init = node.init && this.expr(node.init, annotation);
+        const manager = node.init?.kind === "new" && managerKind(node.init.name);
+        if (manager && (node.mutable || annotation)) fail(at, "declare a memory manager with an inferred const initializer");
+        const init = manager && node.init?.kind === "new"
+          ? this.manager(node.init, manager)
+          : node.init && this.expr(node.init, annotation);
         const type = init?.type ?? annotation;
         if (!type) fail(at, "uninitialized let requires a concrete type");
         if (type.kind === "void") fail(at, "cannot store a void result");
         const id = this.nextLocal++;
         const local: Local = { id, root: id, name: node.name, mutable: node.mutable,
           type, at, storage: managed(type) ? "owner" : "value" };
+        if (managed(type)) local.domain = this.ambient;
         if (init && managed(type) && !ownsValue(init)) {
           const base = origin(init);
           if (!base) fail(init.at, "borrow of a temporary cannot be bound; use copy");
           local.storage = "alias";
           local.root = base.root;
+          local.domain = base.domain;
+        } else if (init && managed(type)) {
+          this.requireDomain(init, this.ambient);
         }
         scope.set(local.name, local);
         return { kind: "local", at, local, init, falls: true };
@@ -418,6 +439,14 @@ class BodyChecker {
         const yes = this.body(node.yes);
         const no = node.no && this.body(node.no);
         return { kind: "if", at, test, yes, no, falls: yes.falls || !no || no.falls };
+      }
+      case "memory": {
+        const manager = this.memoryPlace(node.manager);
+        const previous = this.ambient;
+        this.ambient = manager.id;
+        const body = this.block(node.body);
+        this.ambient = previous;
+        return { kind: "memory", at, manager, body, falls: body.falls };
       }
       case "while": case "for": {
         this.scope.push(new Map());
@@ -434,9 +463,12 @@ class BodyChecker {
         if (!this.loop) fail(at, node.kind + " requires an enclosing loop");
         return { kind: node.kind, at, falls: false };
       case "return": {
-        const value = node.value && this.expr(node.value, this.result);
+        const value = node.value && this.expr(node.value, this.result, "ambient");
         if (value?.type.kind === "void") fail(at, "use a bare return in a void function");
-        if (value && managed(value.type)) this.requireOwner(value, "return");
+        if (value && managed(value.type)) {
+          this.requireOwner(value, "return");
+          this.requireDomain(value, "ambient");
+        }
         const type = value?.type ?? unit;
         if (!this.result) this.result = type;
         expect(type, this.result, at);
@@ -446,8 +478,12 @@ class BodyChecker {
       case "assign": {
         const target = this.place(node.target);
         if (node.op !== "=" && !numeric(target.type)) fail(at, "compound assignment requires a numeric place");
-        const value = this.expr(node.value, target.type);
-        if (managed(target.type)) this.requireOwner(value, "assignment");
+        const domain = origin(target)?.domain ?? this.ambient;
+        const value = this.expr(node.value, target.type, domain);
+        if (managed(target.type)) {
+          this.requireOwner(value, "assignment");
+          this.requireDomain(value, domain);
+        }
         return { kind: "assign", at, target, op: node.op, value, falls: true };
       }
     }
@@ -486,10 +522,47 @@ class BodyChecker {
     return fail(node.at, "assignment requires a local, struct field or array element");
   }
 
-  private expr(node: Expr, hint?: Type): HExpr {
+  private expr(node: Expr, hint?: Type, destination = this.ambient): HExpr {
     const checked = this.expression(node, hint);
     if (hint) expect(checked.type, hint, node.at);
+    if (managed(checked.type)) {
+      switch (checked.kind) {
+        case "copy": checked.domain = destination; break;
+        case "move": checked.domain = checked.local.domain; break;
+        case "local": checked.domain = checked.local.domain; break;
+        case "projection": checked.domain = checked.base.domain ?? origin(checked)?.domain ?? this.ambient; break;
+        default: checked.domain = this.ambient;
+      }
+    } else {
+      // Copyable projections can still lead to a managed location deeper in a graph.
+      if (checked.kind === "projection") checked.domain = checked.base.domain;
+    }
     return checked;
+  }
+
+  private requireDomain(value: HExpr, destination: StaticDomain): void {
+    if (value.domain !== destination && value.domain !== "borrowed" && destination !== "borrowed") {
+      fail(value.at, "owned value crosses memory domains; use copy into the destination");
+    }
+  }
+
+  private memoryPlace(expr: Expr): Local {
+    const local = expr.kind === "name" ? this.local(expr.text) : undefined;
+    if (local?.type.kind !== "manager") fail(expr.at, "expected a local memory manager");
+    return local;
+  }
+
+  private manager(node: Extract<Expr, { kind: "new" }>, kind: ManagerKind): HExpr {
+    const { at, args } = node;
+    const budgeted = managers[kind].budgeted;
+    const count = Number(budgeted);
+    if (args.length < count || args.length > count + 1) {
+      fail(at, kind + (budgeted ? " expects a byte budget and optional export flag" : " expects an optional export flag"));
+    }
+    this.checker.domains = true;
+    const budget = budgeted ? this.expr(args[0], usize) : undefined;
+    const exportable = args[count] && this.expr(args[count], bool);
+    return { kind: "manager", type: { kind: "manager", manager: kind }, budget, exportable, at };
   }
 
   private requireOwner(value: HExpr, context: string): void {
@@ -502,17 +575,22 @@ class BodyChecker {
       case "name": {
         const local = this.local(node.text);
         if (!local) fail(at, "unknown value '" + node.text + "'");
+        if (local.type.kind === "manager") fail(at, "memory managers can only select a memory block or be read by a memory counter");
         return { kind: "local", local, type: local.type, at };
       }
       case "string": return { kind: "text", type: textType, text: node.text, at };
       case "new": {
+        if (managerKind(node.name)) fail(at, "declare a memory manager with an inferred const initializer");
         const symbol = this.symbol.module.names.get(node.name);
         if (symbol?.kind !== "struct" || symbol.record.type.kind !== "class") fail(at, "new requires a class name");
         const { type, fields } = symbol.record;
         if (node.args.length !== fields.length) fail(at, "new " + node.name + " expects " + fields.length + " field values");
         const items = node.args.map((arg, index) => {
           const value = this.expr(arg, fields[index].type);
-          if (managed(value.type)) this.requireOwner(value, "class field initialization");
+          if (managed(value.type)) {
+            this.requireOwner(value, "class field initialization");
+            this.requireDomain(value, this.ambient);
+          }
           return { index, value };
         });
         return { kind: "aggregate", type, at, items };
@@ -558,7 +636,10 @@ class BodyChecker {
         if (hint?.kind === "dynamic") {
           const items = node.items.map((item, index) => {
             const value = this.expr(item, hint.element);
-            if (managed(value.type)) this.requireOwner(value, "array element initialization");
+            if (managed(value.type)) {
+              this.requireOwner(value, "array element initialization");
+              this.requireDomain(value, this.ambient);
+            }
             return { index, value };
           });
           return { kind: "aggregate", type: hint, at, items };
@@ -621,12 +702,20 @@ class BodyChecker {
       if (base.type.kind !== "dynamic") fail(at, "push requires a dynamic array");
       if (origin(base)?.storage === "alias") fail(at, "cannot mutate a dynamic array through a read-only alias");
       if (node.args.length !== 1) fail(at, "push takes one argument");
-      const value = this.expr(node.args[0], base.type.element);
-      if (managed(value.type)) this.requireOwner(value, "push");
+      const domain = base.domain ?? this.ambient;
+      const value = this.expr(node.args[0], base.type.element, domain);
+      if (managed(value.type)) {
+        this.requireOwner(value, "push");
+        this.requireDomain(value, domain);
+      }
       return { kind: "push", base, value, at, type: unit };
     }
     if (node.callee.kind !== "name" || this.local(node.callee.text)) fail(at, "only calls to named functions are supported");
     const name = node.callee.text;
+    if (Object.hasOwn(memoryCounters, name)) {
+      if (node.args.length !== 1) fail(at, name + " takes one memory manager");
+      return { kind: "counter", manager: this.memoryPlace(node.args[0]), counter: name as MemoryCounter, at, type: usize };
+    }
     if (name === "zero") {
       if (node.args.length) fail(at, "zero() takes no arguments");
       if (!hint || hint.kind === "void") fail(at, "zero() needs a concrete value type");
@@ -647,7 +736,10 @@ class BodyChecker {
     const args = node.args.map((arg, index): HExpr => {
       const param = callee.params[index];
       const value = this.expr(arg, param.type);
-      if (param.storage === "owner") this.requireOwner(value, "consuming parameter '" + param.name + "'");
+      if (param.storage === "owner") {
+        this.requireOwner(value, "consuming parameter '" + param.name + "'");
+        this.requireDomain(value, this.ambient);
+      }
       if (param.storage === "parameter") {
         return { kind: "borrow", at: value.at, type: value.type, value, callee: callee.id, parameter: index };
       }

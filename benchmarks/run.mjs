@@ -36,10 +36,25 @@ function matrixReference(size) {
   return sum.toString();
 }
 
+function validateMemory(output) {
+  const expected = Array.from({ length: 16384 }, (_, i) => i % 113).reduce((sum, n) => sum + n, 0);
+  const values = output.trim().split("\n").map(Number);
+  assert.equal(values.length, 12);
+  assert.deepEqual(values.slice(0, 4), Array(4).fill(expected));
+  const [logical, peak, budget, faults, evictions, read, written, remaining] = values.slice(4);
+  assert.equal(budget, 16384);
+  assert.ok(logical > budget && peak > 0 && peak <= budget);
+  assert.ok(faults > 0 && evictions > 0 && read > 0 && written > 0);
+  assert.equal(remaining, 0);
+  return "  tiered: " + logical + " B logical, " + peak + "/" + budget + " B peak managed RAM, "
+    + faults + " faults, " + evictions + " evictions, " + read + " B read, " + written + " B written";
+}
+
 const workloads = [
   { file: "fibonacci", description: "fib(36)", expected: "14930352" },
   { file: "pi", description: "π to 1000 decimal places", expected: piReference(1000) },
   { file: "matrix", description: "192 × 192 matrix product", expected: matrixReference(192) },
+  { file: "memory-domains", description: "16,384 integers across four memory managers", validate: validateMemory },
 ];
 const temp = mkdtempSync(join(tmpdir(), "paper-bench-"));
 try {
@@ -53,16 +68,19 @@ try {
       execFileSync(process.execPath, ["dist/cli.js", "build", "benchmarks/" + workload.file + ".paper", optimization, "-o", file],
         { cwd: root, stdio: ["ignore", "ignore", "inherit"] });
       const times = [];
+      let details;
       for (let run = 0; run < repetitions; run++) {
         const start = performance.now();
         const actual = execFileSync(file, { encoding: "utf8" });
         times.push(performance.now() - start);
-        assert.equal(actual, workload.expected + "\n", workload.file + " result at " + optimization);
+        if (workload.validate) details = workload.validate(actual);
+        else assert.equal(actual, workload.expected + "\n", workload.file + " result at " + optimization);
       }
       times.sort((a, b) => a - b);
       const middle = Math.floor(times.length / 2);
       const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
       console.log(optimization + "  " + workload.description + "  " + median.toFixed(2) + " ms median (" + repetitions + " runs)");
+      if (details) console.log(details);
     }
   }
 } finally {

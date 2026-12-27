@@ -155,7 +155,7 @@ test("type errors and unsupported constructs produce source diagnostics", () => 
     ["function f(): i32 { if (true) return 7; } function main(): void {}", /without returning/],
     ["struct Loop { other: Loop; } function main(): void {}", /recursive fixed layout/],
     ["interface R {} function main(): void {}", /unsupported module syntax/],
-    ["function main(): void { memory (x) { } }", /expected an ASCII identifier/],
+    ["function main(): void { memory (x) { } }", /expected a local memory manager/],
     ["function main(): void { break; }", /enclosing loop/],
     ['import { nope } from "./missing.paper"; function main(): void {}', /cannot resolve source file/],
   ];

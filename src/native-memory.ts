@@ -84,6 +84,27 @@ append:
   ret ptr %element
 }`;
 
+const domainDeclarations = [
+  "declare ptr @paper_domain_open(i32, i32, i64, i1 zeroext, ptr)",
+  "declare void @paper_domain_close(ptr, ptr)",
+  "declare i64 @paper_domain_counter(ptr, i32, ptr)",
+  "declare ptr @paper_domain_of(ptr)",
+  "declare void @paper_domain_require(ptr, ptr, ptr)",
+  "declare void @paper_domain_export(ptr, ptr, ptr)",
+  "declare ptr @paper_domain_alloc(ptr, i64, ptr)",
+  "declare void @paper_domain_free(ptr)",
+  "declare void @paper_buffer_release(i64, ptr, ptr)",
+  "declare void @paper_buffer_read(i64, ptr, i64, ptr, i64, ptr)",
+  "declare void @paper_buffer_write(i64, ptr, i64, ptr, i64, ptr)",
+  "declare void @paper_buffer_copy(i64, ptr, i64, ptr, i64, ptr)",
+  "declare ptr @paper_buffer_direct(i64, ptr, i64, i64, ptr)",
+  "declare ptr @paper_sequence_new(ptr, i64, i64, ptr)",
+  "declare i64 @paper_sequence_push(ptr, i64, ptr)",
+  "declare void @paper_sequence_print(ptr, ptr)",
+];
+
+const runtimeLocation = "@paper.memory.location";
+
 export class NativeMemory {
   private used = false;
   private sequence = false;
@@ -93,13 +114,14 @@ export class NativeMemory {
     private readonly records: RecordType[],
     private readonly llvmType: (type: Type) => string,
     private readonly declarations: Set<string>,
+    private readonly domains: boolean,
   ) {}
 
   allocate(type: Managed): string {
     this.used = true;
-    if (type.kind === "class") return "@paper.alloc";
+    if (type.kind === "class") return this.domains ? "@paper_domain_alloc" : "@paper.alloc";
     this.useSequence();
-    return "@paper.sequence.new";
+    return this.domains ? "@paper_sequence_new" : "@paper.sequence.new";
   }
 
   useSequence(): void {
@@ -137,6 +159,7 @@ export class NativeMemory {
     this.used = true;
     const name = "@paper.drop." + this.key(type);
     if (this.generated.has(name)) return name;
+    if (this.domains) return this.domainDrop(name, type);
     const release: string[] = [];
     if (type.kind === "class") {
       const record = this.records[type.id];
@@ -176,6 +199,7 @@ export class NativeMemory {
     const allocator = this.allocate(type);
     const name = "@paper.copy." + this.key(type);
     if (this.generated.has(name)) return name;
+    if (this.domains) return this.domainCopy(name, type);
     const message = ", ptr %msg, i64 %msgLen)";
     const body: string[] = [];
     if (type.kind === "class") {
@@ -220,7 +244,100 @@ export class NativeMemory {
     return name;
   }
 
+  private domainDrop(name: string, type: Managed): string {
+    const body: string[] = [];
+    if (type.kind === "class") {
+      const record = this.records[type.id];
+      if (record.drop !== undefined) {
+        body.push("  %home = call ptr @paper_domain_of(ptr %object)",
+          "  call void @paper.fn." + record.drop + "(ptr %home, ptr %object)");
+      }
+      for (let index = record.fields.length - 1; index >= 0; index--) {
+        const field = record.fields[index].type;
+        if (!managed(field)) continue;
+        body.push("  %field" + index + " = getelementptr " + recordLayout(type) + ", ptr %object, i32 0, i32 " + index,
+          "  %owned" + index + " = load ptr, ptr %field" + index,
+          "  call void " + this.drop(field) + "(ptr %owned" + index + ")");
+      }
+    } else {
+      this.useSequence();
+      body.push("  %home = call ptr @paper_domain_of(ptr %object)",
+        "  %data = getelementptr " + sequenceLayout + ", ptr %object, i32 0, i32 2",
+        "  %buffer = load i64, ptr %data");
+      const element = type.kind === "string" ? u8 : type.element;
+      if (managed(element)) {
+        body.push("  %scratch = alloca ptr", "  %length = load i64, ptr %object", "  br label %test", "test:",
+          "  %left = phi i64 [ %length, %release ], [ %index, %item ]",
+          "  %empty = icmp eq i64 %left, 0", "  br i1 %empty, label %buffer.free, label %item",
+          "item:", "  %index = sub i64 %left, 1", "  %offset = mul i64 %index, 8",
+          "  call void @paper_buffer_read(i64 %buffer, ptr %home, i64 %offset, ptr %scratch, i64 8, ptr " + runtimeLocation + ")",
+          "  %owned = load ptr, ptr %scratch", "  call void " + this.drop(element) + "(ptr %owned)",
+          "  br label %test", "buffer.free:");
+      }
+      body.push("  call void @paper_buffer_release(i64 %buffer, ptr %home, ptr " + runtimeLocation + ")");
+    }
+    this.generated.set(name, [
+      "define internal void " + name + "(ptr %object) {", "entry:", "  %null = icmp eq ptr %object, null",
+      "  br i1 %null, label %done, label %release", "release:", ...body,
+      "  call void @paper_domain_free(ptr %object)", "  br label %done", "done:", "  ret void", "}",
+    ].join("\n"));
+    return name;
+  }
+
+  private domainCopy(name: string, type: Managed): string {
+    const body = ["  call void @paper_domain_export(ptr %original, ptr %home, ptr %at)"];
+    if (type.kind === "class") {
+      const layout = recordLayout(type);
+      body.push("  %clone = call ptr @paper_domain_alloc(ptr %home, i64 " + this.classSize(type) + ", ptr %at)");
+      this.records[type.id].fields.forEach((field, index) => {
+        const t = this.llvmType(field.type);
+        body.push("  %source" + index + " = getelementptr " + layout + ", ptr %original, i32 0, i32 " + index,
+          "  %dest" + index + " = getelementptr " + layout + ", ptr %clone, i32 0, i32 " + index,
+          "  %value" + index + " = load " + t + ", ptr %source" + index);
+        let value = "%value" + index;
+        if (managed(field.type)) {
+          body.push("  %owned" + index + " = call ptr " + this.copy(field.type) + "(ptr " + value + ", ptr %home, ptr %at)");
+          value = "%owned" + index;
+        }
+        body.push("  store " + t + " " + value + ", ptr %dest" + index);
+      });
+    } else {
+      const element = type.kind === "string" ? u8 : type.element;
+      body.push("  %length = load i64, ptr %original",
+        "  %clone = call ptr @paper_sequence_new(ptr %home, i64 %length, i64 " + this.elementSize(element) + ", ptr %at)",
+        "  %sourceHome = call ptr @paper_domain_of(ptr %original)",
+        "  %from = getelementptr " + sequenceLayout + ", ptr %original, i32 0, i32 2",
+        "  %to = getelementptr " + sequenceLayout + ", ptr %clone, i32 0, i32 2",
+        "  %source = load i64, ptr %from", "  %dest = load i64, ptr %to");
+      if (managed(element)) {
+        body.push("  %scratch = alloca ptr", "  %empty = icmp eq i64 %length, 0",
+          "  br i1 %empty, label %done, label %item", "item:",
+          "  %index = phi i64 [ 0, %entry ], [ %next, %item ]", "  %offset = mul i64 %index, 8",
+          "  call void @paper_buffer_read(i64 %source, ptr %sourceHome, i64 %offset, ptr %scratch, i64 8, ptr %at)",
+          "  %value = load ptr, ptr %scratch",
+          "  %owned = call ptr " + this.copy(element) + "(ptr %value, ptr %home, ptr %at)",
+          "  store ptr %owned, ptr %scratch",
+          "  call void @paper_buffer_write(i64 %dest, ptr %home, i64 %offset, ptr %scratch, i64 8, ptr %at)",
+          "  %next = add i64 %index, 1", "  %finished = icmp eq i64 %next, %length",
+          "  br i1 %finished, label %done, label %item", "done:");
+      } else {
+        body.push("  %extent = mul i64 %length, " + this.elementSize(element),
+          "  call void @paper_buffer_copy(i64 %source, ptr %sourceHome, i64 %dest, ptr %home, i64 %extent, ptr %at)");
+      }
+      body.push("  store i64 %length, ptr %clone");
+    }
+    this.generated.set(name, ["define internal ptr " + name + "(ptr %original, ptr %home, ptr %at) {",
+      "entry:", ...body, "  ret ptr %clone", "}"].join("\n"));
+    return name;
+  }
+
   definitions(): { layouts: string[]; functions: string[] } {
+    if (this.domains) {
+      for (const declaration of domainDeclarations) this.declarations.add(declaration);
+      return { layouts: [sequenceLayout + " = type { i64, i64, i64 }",
+        runtimeLocation + ' = private constant [21 x i8] c"Paper memory runtime\\00"'],
+        functions: [...this.generated.values()] };
+    }
     if (!this.used) return { layouts: [], functions: [] };
     this.declarations.add("declare ptr @calloc(i64, i64)");
     this.declarations.add("declare void @free(ptr)");

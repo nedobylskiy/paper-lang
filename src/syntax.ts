@@ -39,6 +39,7 @@ export type Stmt = Block | (Node & (
   | { kind: "local"; mutable: boolean; name: string; annotation?: TypeSyntax; init?: Expr }
   | { kind: "if"; test: Expr; yes: Stmt; no?: Stmt }
   | { kind: "while"; test: Expr; body: Stmt }
+  | { kind: "memory"; manager: Expr; body: Block }
   | { kind: "for"; init?: Stmt; test?: Expr; step?: Stmt; body: Stmt }
   | { kind: "return"; value?: Expr }
   | { kind: "break" | "continue" }
@@ -243,6 +244,12 @@ class Parser {
       const test = this.expr();
       this.expect(")");
       return { kind: "while", at, test, body: this.statement() };
+    }
+    if (this.accept("memory")) {
+      this.expect("(");
+      const manager = this.expr();
+      this.expect(")");
+      return { kind: "memory", at, manager, body: this.block() };
     }
     if (this.accept("for")) {
       this.expect("(");

@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { check } from "./hir.js";
 import { emitLLVM, target } from "./llvm.js";
 import { lower } from "./mir.js";
@@ -55,7 +56,7 @@ function options(args: string[]): Options {
   return opts;
 }
 
-function assemble(ir: string, dir: string, output: string, opts: Options): void {
+function assemble(ir: string, dir: string, output: string, opts: Options, domains: boolean): void {
   if (opts.emit === "llvm-ir") {
     writeFileSync(output, ir);
     return;
@@ -65,7 +66,10 @@ function assemble(ir: string, dir: string, output: string, opts: Options): void 
   const clang = process.env.PAPER_CLANG ?? "clang";
   const args = ["--target=" + target, opts.optimize, "-Xclang", "-llvm-verify-each", "-x", "ir", input, "-o", output];
   if (opts.emit === "llvm-bc") args.push("-emit-llvm", "-c");
-  else args.push("-lm");
+  else {
+    if (domains) args.push("-x", "c", fileURLToPath(new URL("../runtime/memory.c", import.meta.url)));
+    args.push("-lm");
+  }
   const result = spawnSync(clang, args, { stdio: "inherit" });
   if (result.error) {
     throw new Error("cannot run " + clang + "; install Clang 17+ or set PAPER_CLANG (" + result.error.message + ")");
@@ -99,7 +103,7 @@ function main(args: string[]): number {
     const dir = mkdtempSync(join(tmpdir(), "paper-run-"));
     try {
       const executable = join(dir, "program");
-      assemble(ir, dir, executable, opts);
+      assemble(ir, dir, executable, opts, mir.domains);
       const result = spawnSync(executable, [], { stdio: "inherit" });
       if (result.error) throw result.error;
       if (result.signal) throw new Error("program terminated with " + result.signal);
@@ -115,7 +119,7 @@ function main(args: string[]): number {
   const dir = mkdtempSync(join(dirname(output), ".paper-build-"));
   try {
     const staging = join(dir, "artifact");
-    assemble(ir, dir, staging, opts);
+    assemble(ir, dir, staging, opts, mir.domains);
     renameSync(staging, output);
     console.log(relative(process.cwd(), output));
   } finally {
