@@ -36,7 +36,7 @@ Paper is **not** a JavaScript runtime or a promise of full TypeScript source com
 
 - [Paper Language and Runtime Specification (draft 0.1)](docs/SPECIFICATION.md)
 
-The specification describes the full language and its roadmap. This repository implements the Stage A native compiler baseline.
+The specification describes the full language and its roadmap. This repository implements the Stage A native compiler baseline and the Stage B prototype for ownership and deterministic destruction.
 
 ## Quick start
 
@@ -58,13 +58,20 @@ npm run paper -- build examples/points.paper -O2 -o points
 ## Supported language subset
 
 - Each `.paper` file is a module containing functions, structs and named relative imports. Declarations must be exported to be visible to another module. The entry file defines `main(): void` or `main(): i32`. The latter returns the process exit status.
-- Functions support calls and recursion. Annotate parameter types and use an explicit return type when recursive return inference cannot resolve a signature. Local bindings support `let`, `const` and inferred types, including `auto`. Every local declaration requires an initializer.
+- Functions support calls and recursion. Annotate parameter types and use an explicit return type when recursive return inference cannot resolve a signature. Local bindings support `let`, `const` and inferred types, including `auto`. A `let` with an explicit type can omit its initializer. The compiler checks that an assignment precedes every read on every reachable path.
 - Scalars are `bool`, `i8` through `i64`, `u8` through `u64`, `isize`, `usize`, `f32` and `f64`. Target-sized integers are 64-bit. A numeric literal can take the expected type. Without context, integer literals use `i32` when they fit and otherwise `i64`. Fractional and exponent literals use `f64`. Numeric operands must have the same type after contextual typing. Use `as` for checked integer conversions and for integer-to-float or float-to-float conversions. Parenthesize a cast when it is an operand of arithmetic.
 - Integers trap on overflow, division or remainder by zero, and signed minimum divided by or taken modulo `-1`. Floating-point operations use IEEE values, including infinities and NaNs, without fast-math flags. Comparisons, Boolean short-circuiting, `if`, `while`, C-style `for`, `break` and `continue` are supported. Conditions require `bool`. Simple statements end in semicolons.
 - Structs and fixed arrays are copied by value. Initialize them using literals or `zero()` with a known destination type. Field and element writes mutate the containing value, including through a `const` binding. Rebinding a `const` is an error. Each integer index is checked at runtime. An individual aggregate is limited to 1 MiB in this compiler. Array dimensions are written inside-out, for example `i32[4][3]` is three rows of four integers.
-- `print(value)` prints a numeric or Boolean scalar with a newline. `writeByte(value)` writes a single `u8` to standard output.
+- `print(value)` prints a numeric or Boolean scalar or a UTF-8 string with a newline. `writeByte(value)` writes a single `u8` to standard output.
 
-Later stages of the draft cover ownership and borrowing, heap objects, programmable memory, effects, asynchronous execution and persistence. The current compiler reports unsupported syntax with its source location.
+## Ownership and cleanup
+
+- Classes, `string` values and dynamic `T[]` arrays are managed owners. A class can own other managed values. Construct it with `new ClassName(...)`, supplying one argument per field in declaration order. A value struct and a fixed array contain copyable values in this implementation. Dynamic arrays accept contextual literals, checked indexing, `length: usize` and `push(value)`. An immutable string exposes its UTF-8 bytes through checked indexing and reports its byte count as `length: usize`.
+- `move` consumes an owning local or consuming parameter. `copy` makes an independent deep copy. A bare binding such as `const view = object.field;` creates a read-only alias for a managed field. Owning assignments, managed returns, consuming arguments and element insertion require a fresh result, `move` or `copy`. Copyable values keep value semantics.
+- A managed parameter borrows by default. Write `move value: T` for a consuming parameter. The compiler infers exclusive access from writes and from calls to functions that require exclusive access. Alias lifetimes follow their last use along the control-flow graph. Conflict checks operate on whole owners, including their projections. Borrowed returns, moves out of fields or array elements, cyclic owned type layouts and custom constructors are outside this prototype.
+- A class can define `drop(): void` with access to `this`. On scope exit, live owners are dropped in reverse declaration order, followed by any consuming parameters in reverse parameter order. A class runs `drop()` before dropping its owned fields in reverse declaration order. Arrays drop owned elements from last to first. Reassignment drops the previous owner after evaluating the replacement. Return, break and continue run cleanup for exited scopes. Panic terminates the process with a source diagnostic and status 1.
+
+The [ownership example](examples/ownership.paper) shows borrowed access, deep copying, transfer to a consuming function and destruction of nested allocations. Later stages cover programmable memory domains, asynchronous execution and persistence.
 
 ## Examples and benchmarks
 

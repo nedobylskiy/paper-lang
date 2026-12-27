@@ -1,0 +1,39 @@
+class Label {
+    text: string;
+
+    drop(): void {
+        print(this.text);
+    }
+}
+
+class Box {
+    id: i32;
+    label: Label;
+
+    drop(): void {
+        print(this.id);
+    }
+}
+
+function rename(label: Label, move text: string): void {
+    label.text = move text;
+}
+
+function consume(move box: Box): void {
+    print(box.label.text);
+}
+
+function main(): void {
+    const original = new Box(1, new Label("original"));
+    const view = original.label;
+    print(view.text);
+
+    const cloned = copy original;
+    rename(cloned.label, "clone");
+    consume(move cloned);
+
+    let labels: Label[] = [];
+    labels.push(new Label("first"));
+    labels.push(new Label("second"));
+    print(labels.length);
+}

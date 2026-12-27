@@ -80,12 +80,12 @@ function main(args: string[]): number {
   }
   const opts = options(args);
   const hir = check(opts.file);
+  const mir = lower(hir);
   if (opts.command === "check") return 0;
   if (opts.command === "emit-ir" && opts.stage === "hir") {
     console.log(JSON.stringify(hir, null, 2));
     return 0;
   }
-  const mir = lower(hir);
   if (opts.command === "emit-ir" && opts.stage === "mir") {
     console.log(JSON.stringify(mir, null, 2));
     return 0;

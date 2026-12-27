@@ -5,20 +5,25 @@ import { Block, Decl, Expr, Func, PaperError, parse, Span, Stmt, Struct, TypeSyn
 export type Int = { kind: "int"; name: string; bits: number; signed: boolean };
 export type Float = { kind: "float"; bits: 32 | 64 };
 export type Numeric = Int | Float;
+export type RecordKind = { kind: "struct"; id: number; name: string } | { kind: "class"; id: number; name: string };
+export type Sequence = { kind: "dynamic"; element: Type } | { kind: "string" };
+export type Managed = Extract<RecordKind, { kind: "class" }> | Sequence;
 export type Type = Numeric | { kind: "bool" | "void" }
   | { kind: "array"; element: Type; length: number }
-  | { kind: "struct"; id: number; name: string };
+  | RecordKind | Sequence;
 
 export const bool: Type = { kind: "bool" };
 export const unit: Type = { kind: "void" };
 export const i32: Int = { kind: "int", name: "i32", bits: 32, signed: true };
 const i64: Int = { kind: "int", name: "i64", bits: 64, signed: true };
-const u8: Int = { kind: "int", name: "u8", bits: 8, signed: false };
+export const u8: Int = { kind: "int", name: "u8", bits: 8, signed: false };
+export const usize: Int = { kind: "int", name: "usize", bits: 64, signed: false };
+const textType: Type = { kind: "string" };
 const f64: Float = { kind: "float", bits: 64 };
 const builtTypes = new Map<string, Type>([
   ["bool", bool], ["void", unit], ["i32", i32], ["i64", i64], ["u8", u8], ["f64", f64],
   ["f32", { kind: "float", bits: 32 }],
-  ["usize", { kind: "int", name: "usize", bits: 64, signed: false }],
+  ["usize", usize], ["string", textType],
   ["isize", { kind: "int", name: "isize", bits: 64, signed: true }],
 ]);
 for (const bits of [8, 16, 32, 64]) {
@@ -32,30 +37,38 @@ export function sameType(a: Type, b: Type): boolean {
   if (a.kind === "int" && b.kind === "int") return a.name === b.name;
   if (a.kind === "float" && b.kind === "float") return a.bits === b.bits;
   if (a.kind === "struct" && b.kind === "struct") return a.id === b.id;
+  if (a.kind === "class" && b.kind === "class") return a.id === b.id;
+  if (a.kind === "dynamic" && b.kind === "dynamic") return sameType(a.element, b.element);
   if (a.kind === "array" && b.kind === "array") return a.length === b.length && sameType(a.element, b.element);
-  return a.kind === b.kind && (a.kind === "bool" || a.kind === "void");
+  return a.kind === b.kind && (a.kind === "bool" || a.kind === "void" || a.kind === "string");
 }
 
 export function typeName(t: Type): string {
   switch (t.kind) {
-    case "struct": case "int": return t.name;
+    case "struct": case "class": case "int": return t.name;
     case "float": return "f" + t.bits;
     case "array": return typeName(t.element) + "[" + t.length + "]";
+    case "dynamic": return typeName(t.element) + "[]";
     default: return t.kind;
   }
 }
 
 export function numeric(t: Type): t is Numeric { return t.kind === "int" || t.kind === "float"; }
+export function managed(t: Type): t is Managed { return t.kind === "class" || t.kind === "dynamic" || t.kind === "string"; }
 
 export function intRange(t: Int): [bigint, bigint] {
   const high = 1n << BigInt(t.bits - Number(t.signed));
   return [t.signed ? -high : 0n, high - 1n];
 }
 
-export interface Local { id: number; name: string; type: Type; mutable: boolean; at: Span }
+export interface Local {
+  id: number; name: string; type: Type; mutable: boolean; at: Span;
+  storage: "value" | "owner" | "parameter" | "alias"; root: number;
+}
 export interface RecordType {
-  type: Extract<Type, { kind: "struct" }>;
+  type: RecordKind;
   fields: { name: string; type: Type; at: Span }[];
+  drop?: number;
   at: Span;
 }
 export interface HFunction {
@@ -70,7 +83,7 @@ export interface HFunction {
 export interface HProgram { structs: RecordType[]; functions: HFunction[]; entry: number }
 export interface HBlock { kind: "block"; at: Span; body: HStmt[]; falls: boolean }
 export type HStmt = HBlock | ({ at: Span; falls: boolean } & (
-  | { kind: "local"; local: Local; init: HExpr }
+  | { kind: "local"; local: Local; init?: HExpr }
   | { kind: "if"; test: HExpr; yes: HBlock; no?: HBlock }
   | { kind: "loop"; init?: HStmt; test?: HExpr; step?: HStmt; body: HBlock }
   | { kind: "return"; value?: HExpr }
@@ -78,22 +91,38 @@ export type HStmt = HBlock | ({ at: Span; falls: boolean } & (
   | { kind: "assign"; target: Place; op: string; value: HExpr }
   | { kind: "expr"; value: HExpr }
 ));
-export type Projection = { kind: "field"; field: number } | { kind: "index"; index: HExpr; length: number };
+export type Projection = { kind: "field"; field: number } | { kind: "index"; index: HExpr; length?: number };
 export type Place = { type: Type; at: Span } & (
-  | { kind: "local"; id: number }
+  | { kind: "local"; local: Local }
   | { kind: "projection"; base: Place; projection: Projection }
 );
 export type HExpr = { type: Type; at: Span } & (
   | { kind: "literal"; value: string | number | boolean }
   | { kind: "zero" }
-  | { kind: "local"; id: number }
+  | { kind: "local"; local: Local }
   | { kind: "unary"; op: string; value: HExpr }
   | { kind: "binary"; op: string; left: HExpr; right: HExpr }
   | { kind: "cast"; value: HExpr }
   | { kind: "call"; callee: number | "print" | "writeByte"; args: HExpr[] }
+  | { kind: "borrow"; value: HExpr; callee: number; parameter: number }
+  | { kind: "move"; local: Local }
+  | { kind: "copy"; value: HExpr }
+  | { kind: "text"; text: string }
+  | { kind: "length"; base: HExpr }
+  | { kind: "push"; base: HExpr; value: HExpr }
   | { kind: "aggregate"; items: { index: number; value: HExpr }[] }
   | { kind: "projection"; base: HExpr; projection: Projection }
 );
+
+export function origin(node: HExpr | Place): Local | undefined {
+  if (node.kind === "local") return node.local;
+  if (node.kind === "projection") return origin(node.base);
+  return undefined;
+}
+
+export function ownsValue(node: HExpr): boolean {
+  return managed(node.type) && node.kind !== "local" && node.kind !== "projection" && node.kind !== "borrow";
+}
 
 interface Module { file: string; decls: Decl[]; names: Map<string, Symbol> }
 type Symbol = RecordSymbol | FunctionSymbol;
@@ -149,12 +178,19 @@ class Checker {
     const module: Module = { file: path, decls: parse(path, readFileSync(path, "utf8")), names: new Map() };
     this.modules.set(path, module);
     for (const decl of module.decls) {
-      if (decl.kind === "struct") {
-        const record: RecordType = { type: { kind: "struct", id: this.records.length, name: decl.name },
+      if (decl.kind === "struct" || decl.kind === "class") {
+        const record: RecordType = { type: { kind: decl.kind, id: this.records.length, name: decl.name },
           fields: [], at: decl.at };
         const symbol: RecordSymbol = { kind: "struct", syntax: decl, module, record, state: "new" };
         this.bind(module, decl.name, symbol, decl.at);
         this.records.push(symbol);
+        if (decl.drop) {
+          record.drop = this.functions.length;
+          const syntax: Func = { kind: "function", name: decl.name + ".drop", exported: false,
+            at: decl.drop.at, body: decl.drop, result: { name: "void", at: decl.drop.at },
+            params: [{ name: "this", at: decl.drop.at, type: { name: decl.name, at: decl.at } }] };
+          this.functions.push({ kind: "function", syntax, module, id: record.drop, params: [], state: "new" });
+        }
       } else if (decl.kind === "function") {
         const symbol: FunctionSymbol = { kind: "function", syntax: decl, module, id: this.functions.length,
           params: [], state: "new" };
@@ -185,6 +221,7 @@ class Checker {
   }
 
   private layout(type: Type): Layout {
+    if (managed(type)) return { size: 8, alignment: 8 };
     if (type.kind === "struct") return this.records[type.id].layout!;
     if (type.kind === "array") {
       const element = this.layout(type.element);
@@ -195,6 +232,7 @@ class Checker {
   }
 
   array(element: Type, length: number, at: Span): Type {
+    if (managed(element)) fail(at, "fixed arrays require copyable elements; use a dynamic array T[] for owners");
     if (Math.max(1, this.layout(element).size) * length > maxValueBytes) {
       fail(at, "fixed array exceeds the 1 MiB value limit");
     }
@@ -203,6 +241,7 @@ class Checker {
 
   type(module: Module, syntax: TypeSyntax, allowVoid = false): Type {
     if ("element" in syntax) {
+      if (syntax.length === undefined) return { kind: "dynamic", element: this.type(module, syntax.element) };
       const length = Number(syntax.length.replaceAll("_", ""));
       if (!Number.isSafeInteger(length) || length < 1 || length > 2_147_483_647) {
         fail(syntax.at, "fixed array length must fit in a positive i32");
@@ -222,7 +261,10 @@ class Checker {
 
   private record(symbol: RecordSymbol): void {
     if (symbol.state === "done") return;
-    if (symbol.state === "active") fail(symbol.syntax.at, "recursive fixed layout for '" + symbol.syntax.name + "'");
+    if (symbol.state === "active") {
+      const rule = symbol.syntax.kind === "class" ? "recursive ownership layout" : "recursive fixed layout";
+      fail(symbol.syntax.at, rule + " for '" + symbol.syntax.name + "'");
+    }
     symbol.state = "active";
     const names = new Set<string>();
     let size = 0;
@@ -231,6 +273,9 @@ class Checker {
       if (names.has(field.name)) fail(field.at, "duplicate field '" + field.name + "'");
       names.add(field.name);
       const type = this.type(symbol.module, field.type);
+      if (symbol.syntax.kind === "struct" && managed(type)) {
+        fail(field.at, "managed fields require a class");
+      }
       const layout = this.layout(type);
       alignment = Math.max(alignment, layout.alignment);
       size = Math.ceil(size / layout.alignment) * layout.alignment + layout.size;
@@ -246,7 +291,9 @@ class Checker {
     symbol.params = symbol.syntax.params.map((param, id) => {
       if (names.has(param.name) || intrinsics.has(param.name)) fail(param.at, "duplicate or reserved parameter '" + param.name + "'");
       names.add(param.name);
-      return { at: param.at, id, name: param.name, type: this.type(symbol.module, param.type), mutable: false };
+      const type = this.type(symbol.module, param.type);
+      const storage = managed(type) ? (param.moved ? "owner" : "parameter") : "value";
+      return { at: param.at, root: id, id, name: param.name, type, storage, mutable: false };
     });
     if (!auto(symbol.syntax.result)) symbol.result = this.type(symbol.module, symbol.syntax.result!, true);
   }
@@ -350,9 +397,19 @@ class BodyChecker {
         const scope = this.scope[this.scope.length - 1];
         if (scope.has(node.name) || intrinsics.has(node.name)) fail(at, "duplicate or reserved local '" + node.name + "'");
         const annotation = auto(node.annotation) ? undefined : this.checker.type(this.symbol.module, node.annotation!);
-        const init = this.expr(node.init, annotation);
-        if (init.type.kind === "void") fail(node.init.at, "cannot store a void result");
-        const local = { id: this.nextLocal++, name: node.name, mutable: node.mutable, type: init.type, at };
+        const init = node.init && this.expr(node.init, annotation);
+        const type = init?.type ?? annotation;
+        if (!type) fail(at, "uninitialized let requires a concrete type");
+        if (type.kind === "void") fail(at, "cannot store a void result");
+        const id = this.nextLocal++;
+        const local: Local = { id, root: id, name: node.name, mutable: node.mutable,
+          type, at, storage: managed(type) ? "owner" : "value" };
+        if (init && managed(type) && !ownsValue(init)) {
+          const base = origin(init);
+          if (!base) fail(init.at, "borrow of a temporary cannot be bound; use copy");
+          local.storage = "alias";
+          local.root = base.root;
+        }
         scope.set(local.name, local);
         return { kind: "local", at, local, init, falls: true };
       }
@@ -379,6 +436,7 @@ class BodyChecker {
       case "return": {
         const value = node.value && this.expr(node.value, this.result);
         if (value?.type.kind === "void") fail(at, "use a bare return in a void function");
+        if (value && managed(value.type)) this.requireOwner(value, "return");
         const type = value?.type ?? unit;
         if (!this.result) this.result = type;
         expect(type, this.result, at);
@@ -388,19 +446,24 @@ class BodyChecker {
       case "assign": {
         const target = this.place(node.target);
         if (node.op !== "=" && !numeric(target.type)) fail(at, "compound assignment requires a numeric place");
-        return { kind: "assign", at, target, op: node.op, value: this.expr(node.value, target.type), falls: true };
+        const value = this.expr(node.value, target.type);
+        if (managed(target.type)) this.requireOwner(value, "assignment");
+        return { kind: "assign", at, target, op: node.op, value, falls: true };
       }
     }
   }
 
   private projection(node: Extract<Expr, { kind: "field" | "index" }>, base: Type): { type: Type; projection: Projection } {
     if (node.kind === "index") {
-      if (base.kind !== "array") fail(node.at, "indexing requires a fixed array");
+      if (base.kind !== "array" && base.kind !== "dynamic" && base.kind !== "string") {
+        fail(node.at, "indexing requires an array or string");
+      }
       const index = this.expr(node.index);
       if (index.type.kind !== "int") fail(node.index.at, "array index must be an integer");
-      return { type: base.element, projection: { kind: "index", index, length: base.length } };
+      return { type: base.kind === "string" ? u8 : base.element,
+        projection: { kind: "index", index, length: base.kind === "array" ? base.length : undefined } };
     }
-    if (base.kind !== "struct") fail(node.at, "field access requires a struct");
+    if (base.kind !== "struct" && base.kind !== "class") fail(node.at, "field access requires a struct or class");
     const fields = this.checker.records[base.id].record.fields;
     const field = fields.findIndex(field => field.name === node.name);
     if (field < 0) fail(node.at, "unknown field '" + node.name + "' on " + base.name);
@@ -411,11 +474,13 @@ class BodyChecker {
     if (node.kind === "name") {
       const local = this.local(node.text);
       if (!local) fail(node.at, "unknown local '" + node.text + "'");
+      if (local.storage === "alias") fail(node.at, "cannot write through or rebind a read-only alias");
       if (rebind && !local.mutable) fail(node.at, "cannot rebind const '" + node.text + "'");
-      return { kind: "local", id: local.id, at: node.at, type: local.type };
+      return { kind: "local", local, at: node.at, type: local.type };
     }
     if (node.kind === "field" || node.kind === "index") {
       const base = this.place(node.base, false);
+      if (base.type.kind === "string") fail(node.at, "string bytes and length are immutable");
       return { kind: "projection", base, at: node.at, ...this.projection(node, base.type) };
     }
     return fail(node.at, "assignment requires a local, struct field or array element");
@@ -427,13 +492,40 @@ class BodyChecker {
     return checked;
   }
 
+  private requireOwner(value: HExpr, context: string): void {
+    if (!ownsValue(value)) fail(value.at, context + " requires an owned value; use move or copy");
+  }
+
   private expression(node: Expr, hint?: Type): HExpr {
     const { at } = node;
     switch (node.kind) {
       case "name": {
         const local = this.local(node.text);
         if (!local) fail(at, "unknown value '" + node.text + "'");
-        return { kind: "local", id: local.id, type: local.type, at };
+        return { kind: "local", local, type: local.type, at };
+      }
+      case "string": return { kind: "text", type: textType, text: node.text, at };
+      case "new": {
+        const symbol = this.symbol.module.names.get(node.name);
+        if (symbol?.kind !== "struct" || symbol.record.type.kind !== "class") fail(at, "new requires a class name");
+        const { type, fields } = symbol.record;
+        if (node.args.length !== fields.length) fail(at, "new " + node.name + " expects " + fields.length + " field values");
+        const items = node.args.map((arg, index) => {
+          const value = this.expr(arg, fields[index].type);
+          if (managed(value.type)) this.requireOwner(value, "class field initialization");
+          return { index, value };
+        });
+        return { kind: "aggregate", type, at, items };
+      }
+      case "transfer": {
+        const value = this.expr(node.value, hint);
+        if (value.type.kind === "void") fail(at, "cannot " + node.op + " void");
+        if (!managed(value.type)) return value;
+        if (node.op === "copy") return { kind: "copy", value, at, type: value.type };
+        if (value.kind !== "local" || value.local.storage !== "owner") {
+          fail(at, "move requires an owning local; partial moves and moves from borrows are unsupported");
+        }
+        return { kind: "move", local: value.local, at, type: value.type };
       }
       case "number": return numberLiteral(node.text, false, at, hint);
       case "bool": return { kind: "literal", value: node.value, type: bool, at };
@@ -457,9 +549,20 @@ class BodyChecker {
       case "call": return this.call(node, hint);
       case "field": case "index": {
         const base = this.expr(node.base);
+        if (node.kind === "field" && node.name === "length" && (base.type.kind === "dynamic" || base.type.kind === "string")) {
+          return { kind: "length", base, at, type: usize };
+        }
         return { kind: "projection", base, at, ...this.projection(node, base.type) };
       }
       case "array": {
+        if (hint?.kind === "dynamic") {
+          const items = node.items.map((item, index) => {
+            const value = this.expr(item, hint.element);
+            if (managed(value.type)) this.requireOwner(value, "array element initialization");
+            return { index, value };
+          });
+          return { kind: "aggregate", type: hint, at, items };
+        }
         if (hint?.kind === "array" && node.items.length !== hint.length) fail(at, "array literal length must be " + hint.length);
         if (!node.items.length) fail(at, "cannot infer an empty fixed array");
         const first = this.expr(node.items[0], hint?.kind === "array" ? hint.element : undefined);
@@ -513,23 +616,43 @@ class BodyChecker {
 
   private call(node: Extract<Expr, { kind: "call" }>, hint?: Type): HExpr {
     const { at } = node;
+    if (node.callee.kind === "field" && node.callee.name === "push") {
+      const base = this.expr(node.callee.base);
+      if (base.type.kind !== "dynamic") fail(at, "push requires a dynamic array");
+      if (origin(base)?.storage === "alias") fail(at, "cannot mutate a dynamic array through a read-only alias");
+      if (node.args.length !== 1) fail(at, "push takes one argument");
+      const value = this.expr(node.args[0], base.type.element);
+      if (managed(value.type)) this.requireOwner(value, "push");
+      return { kind: "push", base, value, at, type: unit };
+    }
     if (node.callee.kind !== "name" || this.local(node.callee.text)) fail(at, "only calls to named functions are supported");
     const name = node.callee.text;
     if (name === "zero") {
       if (node.args.length) fail(at, "zero() takes no arguments");
       if (!hint || hint.kind === "void") fail(at, "zero() needs a concrete value type");
+      if (managed(hint)) fail(at, "use a constructor, string literal or array literal for a managed value");
       return { kind: "zero", type: hint, at };
     }
     if (name === "print" || name === "writeByte") {
       if (node.args.length !== 1) fail(at, name + " takes one argument");
       const value = this.expr(node.args[0], name === "writeByte" ? u8 : undefined);
-      if (!numeric(value.type) && value.type.kind !== "bool") fail(at, name + " requires a scalar");
+      if (!numeric(value.type) && value.type.kind !== "bool" && value.type.kind !== "string") {
+        fail(at, name + " requires a scalar or string");
+      }
       return { kind: "call", type: unit, at, callee: name, args: [value] };
     }
     const callee = this.symbol.module.names.get(name);
     if (callee?.kind !== "function") fail(at, "unknown function '" + name + "'");
     if (node.args.length !== callee.params.length) fail(at, name + " expects " + callee.params.length + " arguments");
-    const args = node.args.map((arg, index) => this.expr(arg, callee.params[index].type));
+    const args = node.args.map((arg, index): HExpr => {
+      const param = callee.params[index];
+      const value = this.expr(arg, param.type);
+      if (param.storage === "owner") this.requireOwner(value, "consuming parameter '" + param.name + "'");
+      if (param.storage === "parameter") {
+        return { kind: "borrow", at: value.at, type: value.type, value, callee: callee.id, parameter: index };
+      }
+      return value;
+    });
     return { kind: "call", at, type: this.checker.result(callee, at), callee: callee.id, args };
   }
 }

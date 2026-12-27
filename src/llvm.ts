@@ -1,5 +1,6 @@
-import { intRange, Int, Type } from "./hir.js";
+import { intRange, Int, managed, Managed, Type, u8 } from "./hir.js";
 import { MFunction, MProgram, Op, Value } from "./mir.js";
+import { NativeMemory, recordLayout, sequenceLayout } from "./native-memory.js";
 import { Span } from "./syntax.js";
 
 export const target = "x86_64-unknown-linux-gnu";
@@ -11,7 +12,8 @@ function llvmType(type: Type): string {
     case "bool": return "i1";
     case "void": return "void";
     case "array": return "[" + type.length + " x " + llvmType(type.element) + "]";
-    case "struct": return "%paper.struct." + type.id;
+    case "struct": return recordLayout(type);
+    case "class": case "dynamic": case "string": return "ptr";
   }
 }
 
@@ -30,6 +32,11 @@ const arithmetic = new Map([["+", "add"], ["-", "sub"], ["*", "mul"], ["/", "div
 class LLVM {
   private readonly strings = new Map<string, { name: string; size: number; definition: string }>();
   readonly declarations = new Set<string>();
+  readonly memory: NativeMemory;
+
+  constructor(private readonly program: MProgram) {
+    this.memory = new NativeMemory(program.structs, llvmType, this.declarations);
+  }
 
   string(text: string): { name: string; size: number } {
     const existing = this.strings.get(text);
@@ -44,17 +51,20 @@ class LLVM {
     return value;
   }
 
-  module(program: MProgram): string {
+  module(): string {
+    const program = this.program;
     const structs = program.structs.map(record =>
-      llvmType(record.type) + " = type { " + record.fields.map(field => llvmType(field.type)).join(", ") + " }");
+      recordLayout(record.type) + " = type { " + record.fields.map(field => llvmType(field.type)).join(", ") + " }");
     const functions = program.functions.map(fn => new FunctionLLVM(this, fn).run());
+    const runtime = this.memory.definitions();
     const main = program.functions[program.entry];
     const fn = "@paper.fn." + main.id + "()";
     const wrapper = main.result.kind === "void"
       ? "define i32 @main() {\n  call void " + fn + "\n  ret i32 0\n}"
       : "define i32 @main() {\n  %status = call i32 " + fn + "\n  ret i32 %status\n}";
-    return ['target triple = "' + target + '"', ...structs, ...Array.from(this.strings.values(), s => s.definition),
-      ...this.declarations, ...functions, wrapper].join("\n\n") + "\n";
+    return ['target triple = "' + target + '"', ...structs, ...runtime.layouts,
+      ...Array.from(this.strings.values(), s => s.definition),
+      ...this.declarations, ...runtime.functions, ...functions, wrapper].join("\n\n") + "\n";
   }
 }
 
@@ -71,7 +81,10 @@ class FunctionLLVM {
     for (const block of this.fn.blocks) {
       this.lines.push("bb" + block.id + ":");
       if (block.id === 0) {
-        for (const slot of this.fn.slots) this.emit(this.reg(slot) + " = alloca " + llvmType(slot.type));
+        for (const slot of this.fn.slots) {
+          this.emit(this.reg(slot) + " = alloca " + llvmType(slot.type));
+          if (managed(slot.type)) this.emit("store ptr null, ptr " + this.reg(slot));
+        }
       }
       for (const op of block.ops) this.operation(op);
       const term = block.term!;
@@ -110,6 +123,45 @@ class FunctionLLVM {
 
   private operation(op: Op): void {
     switch (op.kind) {
+      case "lifetime": break;
+      case "allocate":
+        this.allocate(op.out, op.out.type as Managed, op.count ?? 0, op.at);
+        break;
+      case "text": {
+        const literal = this.module.string(op.text);
+        const length = literal.size - 1;
+        this.allocate(op.out, op.out.type as Managed, length, op.at);
+        if (length) {
+          const bytes = this.buffer(this.reg(op.out));
+          this.emit("call void @llvm.memcpy.p0.p0.i64(ptr " + bytes + ", ptr " + literal.name + ", i64 " + length + ", i1 false)");
+          this.emit("store i64 " + length + ", ptr " + this.reg(op.out));
+        }
+        break;
+      }
+      case "length":
+        this.emit(this.reg(op.out) + " = load i64, ptr " + this.reg(op.base));
+        break;
+      case "push": {
+        this.module.memory.useSequence();
+        const slot = this.tmp();
+        const size = this.module.memory.elementSize(op.value.type);
+        this.emit(slot + " = call ptr @paper.sequence.push(" + this.typed(op.base)
+          + ", i64 " + size + ", " + this.allocationMessage(op.at) + ")");
+        this.emit("store " + this.typed(op.value) + ", ptr " + slot);
+        break;
+      }
+      case "copy":
+        this.emit(this.reg(op.out) + " = call ptr " + this.module.memory.copy(op.out.type as Managed)
+          + "(" + this.typed(op.value) + ", " + this.allocationMessage(op.at) + ")");
+        break;
+      case "drop": {
+        const pointer = this.reg(op.place);
+        const value = this.tmp();
+        this.emit(value + " = load ptr, ptr " + pointer);
+        this.emit("store ptr null, ptr " + pointer);
+        this.emit("call void " + this.module.memory.drop(op.place.type as Managed) + "(ptr " + value + ")");
+        break;
+      }
       case "constant":
         this.inline.set(op.out.id, op.out.type.kind === "float" ? floatConstant(Number(op.value)) : String(op.value));
         break;
@@ -130,17 +182,30 @@ class FunctionLLVM {
         }
         break;
       }
-      case "field":
-        this.emit(this.reg(op.out) + " = getelementptr " + llvmType(op.base.type) + ", ptr " + this.reg(op.base)
+      case "field": {
+        const type = op.base.type;
+        if (type.kind !== "struct" && type.kind !== "class") throw new Error("expected record MIR base");
+        this.emit(this.reg(op.out) + " = getelementptr " + recordLayout(type) + ", ptr " + this.reg(op.base)
           + ", i32 0, i32 " + op.field);
         break;
+      }
       case "index": {
         const index = this.extend(op.index, 64);
         const invalid = this.tmp();
-        this.emit(invalid + " = icmp uge i64 " + index + ", " + op.length);
+        const base = this.reg(op.base);
+        let length = String(op.length);
+        if (op.length === undefined) {
+          length = this.tmp();
+          this.emit(length + " = load i64, ptr " + base);
+        }
+        this.emit(invalid + " = icmp uge i64 " + index + ", " + length);
         this.guard(invalid, op.at, "array index out of bounds");
-        this.emit(this.reg(op.out) + " = getelementptr " + llvmType(op.base.type) + ", ptr " + this.reg(op.base)
-          + ", i64 0, i64 " + index);
+        if (op.length === undefined) {
+          const data = this.buffer(base);
+          this.emit(this.reg(op.out) + " = getelementptr " + llvmType(op.out.type) + ", ptr " + data + ", i64 " + index);
+        } else {
+          this.emit(this.reg(op.out) + " = getelementptr " + llvmType(op.base.type) + ", ptr " + base + ", i64 0, i64 " + index);
+        }
         break;
       }
       case "insert":
@@ -161,6 +226,30 @@ class FunctionLLVM {
       case "cast": this.cast(op.out, op.value, op.at); break;
       case "call": this.call(op); break;
     }
+  }
+
+  private allocationMessage(at: Span): string {
+    const message = this.module.string(at.file + ":" + at.line + ":" + at.column + ": runtime error: allocation failed\n");
+    return "ptr " + message.name + ", i64 " + (message.size - 1);
+  }
+
+  private allocate(out: Value, type: Managed, capacity: number, at: Span): void {
+    const allocator = this.module.memory.allocate(type);
+    const size = type.kind === "class"
+      ? this.module.memory.classSize(type)
+      : this.module.memory.elementSize(type.kind === "string" ? u8 : type.element);
+    const count = type.kind === "class" ? 1 : capacity;
+    this.emit(this.reg(out) + " = call ptr " + allocator + "(i64 " + count + ", i64 " + size + ", "
+      + this.allocationMessage(at) + ")");
+  }
+
+  private buffer(base: string): string {
+    this.module.memory.useSequence();
+    const address = this.tmp();
+    const data = this.tmp();
+    this.emit(address + " = getelementptr " + sequenceLayout + ", ptr " + base + ", i32 0, i32 2");
+    this.emit(data + " = load ptr, ptr " + address);
+    return data;
   }
 
   private extend(value: Value, bits: number): string {
@@ -285,6 +374,24 @@ class FunctionLLVM {
       this.emit("call i32 @puts(ptr " + text + ")");
       return;
     }
+    if (type.kind === "string") {
+      this.module.declarations.add("@stdout = external global ptr");
+      this.module.declarations.add("declare i64 @fwrite(ptr, i64, i64, ptr)");
+      this.module.declarations.add("declare i32 @putchar(i32)");
+      const empty = this.module.string("").name;
+      const length = this.tmp();
+      const zero = this.tmp();
+      const stream = this.tmp();
+      const bytes = this.buffer(this.reg(value));
+      const text = this.tmp();
+      this.emit(length + " = load i64, ptr " + this.reg(value));
+      this.emit(zero + " = icmp eq i64 " + length + ", 0");
+      this.emit(text + " = select i1 " + zero + ", ptr " + empty + ", ptr " + bytes);
+      this.emit(stream + " = load ptr, ptr @stdout");
+      this.emit("call i64 @fwrite(ptr " + text + ", i64 1, i64 " + length + ", ptr " + stream + ")");
+      this.emit("call i32 @putchar(i32 10)");
+      return;
+    }
     this.module.declarations.add("declare i32 @printf(ptr, ...)");
     if (type.kind === "int") {
       const format = this.module.string(type.signed ? "%lld\n" : "%llu\n").name;
@@ -301,4 +408,4 @@ class FunctionLLVM {
   }
 }
 
-export function emitLLVM(program: MProgram): string { return new LLVM().module(program); }
+export function emitLLVM(program: MProgram): string { return new LLVM(program).module(); }

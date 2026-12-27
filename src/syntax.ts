@@ -23,9 +23,11 @@ export class PaperError extends Error {
 }
 
 export interface Node { at: Span }
-export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length: string });
-export interface Field extends Node { name: string; type: TypeSyntax }
-export interface Struct extends Node { kind: "struct"; name: string; exported: boolean; fields: Field[] }
+export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length?: string });
+export interface Field extends Node { name: string; type: TypeSyntax; moved?: boolean }
+export interface Struct extends Node {
+  kind: "struct" | "class"; name: string; exported: boolean; fields: Field[]; drop?: Block;
+}
 export interface Func extends Node {
   kind: "function"; name: string; exported: boolean; params: Field[]; result?: TypeSyntax; body: Block;
 }
@@ -34,7 +36,7 @@ export type Decl = Struct | Func | Import;
 export interface Block extends Node { kind: "block"; body: Stmt[] }
 
 export type Stmt = Block | (Node & (
-  | { kind: "local"; mutable: boolean; name: string; annotation?: TypeSyntax; init: Expr }
+  | { kind: "local"; mutable: boolean; name: string; annotation?: TypeSyntax; init?: Expr }
   | { kind: "if"; test: Expr; yes: Stmt; no?: Stmt }
   | { kind: "while"; test: Expr; body: Stmt }
   | { kind: "for"; init?: Stmt; test?: Expr; step?: Stmt; body: Stmt }
@@ -45,9 +47,11 @@ export type Stmt = Block | (Node & (
 ));
 
 export type Expr = Node & (
-  | { kind: "name" | "number"; text: string }
+  | { kind: "name" | "number" | "string"; text: string }
   | { kind: "bool"; value: boolean }
   | { kind: "unary"; op: string; value: Expr }
+  | { kind: "transfer"; op: "move" | "copy"; value: Expr }
+  | { kind: "new"; name: string; args: Expr[] }
   | { kind: "binary"; op: string; left: Expr; right: Expr }
   | { kind: "cast"; value: Expr; target: TypeSyntax }
   | { kind: "call"; callee: Expr; args: Expr[] }
@@ -159,20 +163,35 @@ class Parser {
       if (this.accept("function")) {
         const name = this.name().text;
         this.expect("(");
-        const params = this.list(")", () => this.field());
+        const params = this.list(")", () => {
+          const moved = this.accept("move");
+          return { ...this.field(), moved };
+        });
         const result = this.accept(":") ? this.type() : undefined;
         decls.push({ kind: "function", at, name, exported, params, result, body: this.block() });
-      } else if (this.accept("struct")) {
+      } else if (this.is("struct") || this.is("class")) {
+        const kind = this.take().text as Struct["kind"];
         const name = this.name().text;
         this.expect("{");
         const fields: Field[] = [];
+        let drop: Block | undefined;
         while (!this.accept("}")) {
-          fields.push(this.field());
-          this.expect(";");
+          const field = this.name();
+          if (kind === "class" && field.text === "drop" && this.accept("(")) {
+            if (drop) throw new PaperError(field.at, "duplicate drop() method");
+            this.expect(")");
+            this.expect(":");
+            this.expect("void");
+            drop = this.block();
+          } else {
+            this.expect(":");
+            fields.push({ name: field.text, at: field.at, type: this.type() });
+            this.expect(";");
+          }
         }
-        decls.push({ kind: "struct", at, name, exported, fields });
+        decls.push({ kind, at, name, exported, fields, drop });
       } else {
-        this.error("unsupported module syntax; expected a function, struct or named import");
+        this.error("unsupported module syntax; expected a function, struct, class or named import");
       }
     }
     return decls;
@@ -185,9 +204,13 @@ class Parser {
   }
 
   private type(): TypeSyntax {
-    const name = this.is("void") || this.is("auto") ? this.take() : this.name();
+    const name = this.is("void") || this.is("auto") || this.is("string") ? this.take() : this.name();
     let type: TypeSyntax = { name: name.text, at: name.at };
     while (this.accept("[")) {
+      if (this.accept("]")) {
+        type = { element: type, at: name.at };
+        continue;
+      }
       if (this.token.kind !== ts.SyntaxKind.NumericLiteral || !/^[0-9][0-9_]*$/.test(this.token.text)) {
         this.error("expected a decimal fixed array length");
       }
@@ -252,8 +275,9 @@ class Parser {
       const mutable = this.take().text === "let";
       const name = this.name().text;
       const annotation = this.accept(":") ? this.type() : undefined;
-      this.expect("=");
-      return { kind: "local", at, mutable, name, annotation, init: this.expr() };
+      const init = this.accept("=") ? this.expr() : undefined;
+      if (!init && (!mutable || !annotation)) this.error("declaration requires an initializer or a typed let");
+      return { kind: "local", at, mutable, name, annotation, init };
     }
     const lhs = this.expr();
     if (["=", "+=", "-=", "*=", "/=", "%="].includes(this.token.text)) {
@@ -284,6 +308,10 @@ class Parser {
     if (["-", "+", "!"].includes(this.token.text)) {
       const { at, text: op } = this.take();
       return { kind: "unary", at, op, value: this.prefix() };
+    }
+    if (this.is("move") || this.is("copy")) {
+      const { at, text } = this.take();
+      return { kind: "transfer", op: text as "move" | "copy", at, value: this.prefix() };
     }
     let base = this.primary();
     for (;;) {
@@ -321,6 +349,13 @@ class Parser {
     if (kind === ts.SyntaxKind.NumericLiteral) {
       this.take();
       return { kind: "number", at, text };
+    }
+    if (kind === ts.SyntaxKind.StringLiteral) return { kind: "string", at, text: this.take().value };
+    if (this.accept("this")) return { kind: "name", at, text };
+    if (this.accept("new")) {
+      const name = this.name().text;
+      this.expect("(");
+      return { kind: "new", at, name, args: this.list(")", () => this.expr()) };
     }
     if (this.accept("true")) return { kind: "bool", at, value: true };
     if (this.accept("false")) return { kind: "bool", at, value: false };

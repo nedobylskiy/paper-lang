@@ -1,20 +1,34 @@
-import { bool, HExpr, HFunction, HProgram, HStmt, Local, Place, Projection, Type, unit } from "./hir.js";
+import { bool, HExpr, HFunction, HProgram, HStmt, Local, managed, origin, ownsValue, Place, Projection, Type, unit } from "./hir.js";
 import { Span } from "./syntax.js";
+import { verifyOwnership } from "./ownership.js";
 
 export interface Value { id: number; type: Type }
 export interface Address { id: number; type: Type }
 export interface Slot { id: number; type: Type; name: string; at: Span }
+export type AccessMode = "read" | "write" | { callee: number; parameter: number };
+export type Lifetime =
+  | { action: "initialize" | "forget" | "use"; local: Local }
+  | { action: "access"; root: Local; mode: AccessMode }
+  | { action: "begin"; loan: number; root: Local; mode: AccessMode }
+  | { action: "keep"; loan: number };
 export type Op = { at: Span } & (
+  | ({ kind: "lifetime" } & Lifetime)
   | { kind: "constant"; out: Value; value: string | number | boolean }
   | { kind: "zero"; out: Value }
   | { kind: "load"; out: Value; from: Address }
   | { kind: "store"; to: Address; value: Value }
-  | { kind: "field"; out: Address; base: Address; field: number }
-  | { kind: "index"; out: Address; base: Address; index: Value; length: number }
+  | { kind: "field"; out: Address; base: Address | Value; field: number }
+  | { kind: "index"; out: Address; base: Address | Value; index: Value; length?: number }
   | { kind: "insert"; out: Value; base: Value; index: number; value: Value }
   | { kind: "unary"; out: Value; op: string; value: Value }
   | { kind: "binary"; out: Value; op: string; left: Value; right: Value }
   | { kind: "cast"; out: Value; value: Value }
+  | { kind: "allocate"; out: Value; count?: number }
+  | { kind: "text"; out: Value; text: string }
+  | { kind: "length"; out: Value; base: Value }
+  | { kind: "push"; base: Value; value: Value }
+  | { kind: "copy"; out: Value; value: Value }
+  | { kind: "drop"; place: Address }
   | { kind: "call"; out?: Value; callee: number | "print" | "writeByte"; args: Value[] }
 );
 export type Term =
@@ -24,7 +38,8 @@ export type Term =
   | { kind: "unreachable" };
 export interface BasicBlock { id: number; ops: Op[]; term?: Term }
 export interface MFunction {
-  id: number; name: string; result: Type; at: Span; params: Value[]; slots: Slot[]; blocks: BasicBlock[];
+  id: number; name: string; result: Type; at: Span; params: Value[]; parameters: Local[];
+  slots: Slot[]; blocks: BasicBlock[]; exclusive: number[];
 }
 export interface MProgram { structs: HProgram["structs"]; functions: MFunction[]; entry: number }
 
@@ -33,7 +48,10 @@ class Lower {
   private readonly locals = new Map<number, Address>();
   private readonly slots: Slot[] = [];
   private readonly blocks: BasicBlock[] = [];
-  private readonly loops: { breakTo: number; continueTo: number }[] = [];
+  private readonly loops: { breakTo: number; continueTo: number; depth: number }[] = [];
+  private readonly scopes: Local[][] = [[]];
+  private readonly temporaries: Address[] = [];
+  private nextLoan = -1;
   private current = this.block();
 
   constructor(private readonly source: HFunction) {}
@@ -42,15 +60,20 @@ class Lower {
     const params = this.source.params.map(local => {
       const arg = this.value(local.type);
       this.store(this.local(local), arg, local.at);
+      this.life(local.at, { action: "initialize", local });
       return arg;
     });
     this.stmt(this.source.body);
-    if (!this.current.term) this.current.term = { kind: "return" };
+    if (!this.current.term) {
+      this.cleanup(0);
+      this.current.term = { kind: "return" };
+    }
     for (const block of this.blocks) {
       if (!block.term) throw new Error("unterminated Paper MIR block in " + this.source.name);
     }
     const { id, name, result, at } = this.source;
-    return { id, name, result, at, params, slots: this.slots, blocks: this.blocks };
+    return { id, name, result, at, params, parameters: this.source.params, slots: this.slots,
+      blocks: this.blocks, exclusive: [] };
   }
 
   private value(type: Type): Value { return { id: this.next++, type }; }
@@ -64,6 +87,7 @@ class Lower {
   private local(local: Local): Address {
     const address = this.slot(local.type, local.name, local.at);
     this.locals.set(local.id, address);
+    this.scopes[this.scopes.length - 1].push(local);
     return address;
   }
 
@@ -74,6 +98,51 @@ class Lower {
   }
 
   private emit(op: Op): void { this.current.ops.push(op); }
+
+  private life(at: Span, event: Lifetime): void { this.emit({ kind: "lifetime", at, ...event }); }
+
+  private access(root: Local | undefined, at: Span, mode: AccessMode): void {
+    if (root && managed(root.type)) this.life(at, { action: "access", root, mode });
+  }
+
+  private begin(root: Local | undefined, at: Span, mode: AccessMode, loan = this.nextLoan--): number | undefined {
+    if (!root || !managed(root.type)) return undefined;
+    this.life(at, { action: "begin", loan, root, mode });
+    return loan;
+  }
+
+  private keep(loan: number | undefined, at: Span): void {
+    if (loan !== undefined) this.life(at, { action: "keep", loan });
+  }
+
+  private use(local: Local, at: Span): Address {
+    this.life(at, { action: "use", local });
+    this.keep(local.storage === "alias" ? local.id : undefined, at);
+    this.access(local, at, "read");
+    return this.locals.get(local.id)!;
+  }
+
+  private stash(value: Value, at: Span): Address {
+    const temporary = this.slot(value.type, "temporary", at);
+    this.store(temporary, value, at);
+    if (managed(value.type)) this.temporaries.push(temporary);
+    return temporary;
+  }
+
+  private flush(at: Span): void {
+    while (this.temporaries.length) this.emit({ kind: "drop", place: this.temporaries.pop()!, at });
+  }
+
+  private cleanup(depth: number): void {
+    for (let frame = this.scopes.length - 1; frame >= depth; frame--) {
+      for (const local of this.scopes[frame].slice().reverse()) {
+        if (local.storage === "owner") {
+          this.access(local, local.at, "write");
+          this.emit({ kind: "drop", at: local.at, place: this.locals.get(local.id)! });
+        }
+      }
+    }
+  }
 
   private go(to: BasicBlock): void { this.current.term = { kind: "goto", to: to.id }; }
 
@@ -103,61 +172,91 @@ class Lower {
     return out;
   }
 
-  private project(base: Address, projection: Projection, type: Type, at: Span): Address {
+  private project(base: Address, projection: Projection, type: Type, at: Span, root?: Local): Address {
     const out = this.value(type);
+    const pointer = managed(base.type) ? this.load(base, at) : base;
     if (projection.kind === "field") {
-      this.emit({ kind: "field", base, out, field: projection.field, at });
+      this.emit({ kind: "field", base: pointer, out, field: projection.field, at });
     } else {
+      const loan = this.begin(root, at, "read");
       const index = this.expr(projection.index);
-      this.emit({ kind: "index", base, out, index, length: projection.length, at });
+      this.keep(loan, at);
+      this.emit({ kind: "index", base: pointer, out, index, length: projection.length, at });
     }
     return out;
   }
 
-  private place(node: Place): Address {
-    if (node.kind === "local") return this.locals.get(node.id)!;
-    return this.project(this.place(node.base), node.projection, node.type, node.at);
+  private place(node: Place, read = false): Address {
+    if (node.kind === "local") return read ? this.use(node.local, node.at) : this.locals.get(node.local.id)!;
+    return this.project(this.place(node.base, true), node.projection, node.type, node.at, origin(node));
   }
 
   private materialize(node: HExpr): Address {
-    if (node.kind === "local") return this.locals.get(node.id)!;
+    if (node.kind === "local") return this.use(node.local, node.at);
     if (node.kind === "projection") {
-      return this.project(this.materialize(node.base), node.projection, node.type, node.at);
+      return this.project(this.materialize(node.base), node.projection, node.type, node.at, origin(node));
     }
-    const address = this.slot(node.type, "temporary", node.at);
-    this.store(address, this.expr(node), node.at);
-    return address;
+    return this.stash(this.expr(node), node.at);
+  }
+
+  private borrowed(node: HExpr): Value {
+    const value = this.expr(node);
+    if (ownsValue(node)) this.stash(value, node.at);
+    return value;
   }
 
   private stmt(stmt: HStmt): void {
     const { at } = stmt;
     switch (stmt.kind) {
       case "block":
+        this.scopes.push([]);
         for (const child of stmt.body) {
           if (this.current.term) break;
           this.stmt(child);
         }
+        if (!this.current.term) this.cleanup(this.scopes.length - 1);
+        this.scopes.pop();
         break;
-      case "local":
-        this.store(this.local(stmt.local), this.expr(stmt.init), at);
+      case "local": {
+        const to = this.local(stmt.local);
+        this.life(at, { action: "forget", local: stmt.local });
+        if (stmt.init) {
+          const value = this.expr(stmt.init);
+          if (stmt.local.storage === "alias") this.begin(origin(stmt.init), at, "read", stmt.local.id);
+          this.store(to, value, at);
+          this.life(at, { action: "initialize", local: stmt.local });
+          this.flush(at);
+        }
         break;
+      }
       case "expr":
-        this.expr(stmt.value);
+        this.borrowed(stmt.value);
+        this.flush(at);
         break;
       case "assign": {
-        const to = this.place(stmt.target);
+        const root = origin(stmt.target);
+        const to = this.place(stmt.target, stmt.op !== "=");
+        const protect = this.begin(stmt.target.kind === "projection" ? root : undefined, at, "read");
         const old = stmt.op === "=" ? undefined : this.load(to, at);
         const rhs = this.expr(stmt.value);
+        this.keep(protect, at);
+        this.access(root, at, "write");
+        if (managed(to.type)) this.emit({ kind: "drop", at, place: to });
         this.store(to, old ? this.binary(to.type, stmt.op.slice(0, -1), old, rhs, at) : rhs, at);
+        if (stmt.target.kind === "local") this.life(at, { action: "initialize", local: stmt.target.local });
+        this.flush(at);
         break;
       }
       case "return": {
         const value = stmt.value && this.expr(stmt.value);
+        this.flush(at);
+        this.cleanup(0);
         this.current.term = { kind: "return", value };
         break;
       }
       case "if": {
         const test = this.expr(stmt.test);
+        this.flush(at);
         const yes = this.block();
         const no = this.block();
         const end = this.block();
@@ -173,6 +272,7 @@ class Lower {
         break;
       }
       case "loop": {
+        this.scopes.push([]);
         if (stmt.init) this.stmt(stmt.init);
         const test = this.block();
         const body = this.block();
@@ -180,9 +280,12 @@ class Lower {
         const end = this.block();
         this.go(test);
         this.current = test;
-        if (stmt.test) this.branch(this.expr(stmt.test), body, end);
-        else this.go(body);
-        this.loops.push({ breakTo: end.id, continueTo: step.id });
+        if (stmt.test) {
+          const condition = this.expr(stmt.test);
+          this.flush(at);
+          this.branch(condition, body, end);
+        } else this.go(body);
+        this.loops.push({ breakTo: end.id, continueTo: step.id, depth: this.scopes.length });
         this.current = body;
         this.stmt(stmt.body);
         if (!this.current.term) this.go(step);
@@ -193,10 +296,13 @@ class Lower {
           this.go(test);
         }
         this.current = end;
+        this.cleanup(this.scopes.length - 1);
+        this.scopes.pop();
         break;
       }
       case "break": case "continue": {
         const loop = this.loops[this.loops.length - 1];
+        this.cleanup(loop.depth);
         this.current.term = { kind: "goto", to: stmt.kind === "break" ? loop.breakTo : loop.continueTo };
         break;
       }
@@ -212,7 +318,44 @@ class Lower {
         this.emit({ kind: "zero", out, at });
         return out;
       }
-      case "local": return this.load(this.locals.get(node.id)!, at);
+      case "local": return this.load(this.use(node.local, at), at);
+      case "move": {
+        const from = this.use(node.local, at);
+        this.access(node.local, at, "write");
+        const value = this.load(from, at);
+        const empty = this.value(type);
+        this.emit({ kind: "zero", out: empty, at });
+        this.store(from, empty, at);
+        this.life(at, { action: "forget", local: node.local });
+        return value;
+      }
+      case "copy": {
+        const value = this.borrowed(node.value);
+        const out = this.value(type);
+        this.emit({ kind: "copy", value, out, at });
+        return out;
+      }
+      case "text": {
+        const out = this.value(type);
+        this.emit({ kind: "text", text: node.text, out, at });
+        return out;
+      }
+      case "length": {
+        const base = this.borrowed(node.base);
+        const out = this.value(type);
+        this.emit({ kind: "length", base, out, at });
+        return out;
+      }
+      case "push": {
+        const base = this.borrowed(node.base);
+        const root = origin(node.base);
+        const protect = this.begin(root, at, "read");
+        const value = this.expr(node.value);
+        this.keep(protect, at);
+        this.access(root, at, "write");
+        this.emit({ kind: "push", base, value, at });
+        return { id: -1, type: unit };
+      }
       case "projection": return this.load(this.materialize(node), at);
       case "unary": {
         const value = this.expr(node.value);
@@ -247,6 +390,21 @@ class Lower {
         return out;
       }
       case "aggregate": {
+        if (type.kind === "class" || type.kind === "dynamic") {
+          const out = this.value(type);
+          this.emit({ kind: "allocate", out, count: node.items.length, at });
+          for (const item of node.items) {
+            const value = this.expr(item.value);
+            if (type.kind === "class") {
+              const field = this.value(value.type);
+              this.emit({ kind: "field", base: out, field: item.index, out: field, at });
+              this.store(field, value, at);
+            } else {
+              this.emit({ kind: "push", base: out, value, at });
+            }
+          }
+          return out;
+        }
         let base = this.value(type);
         this.emit({ kind: "zero", out: base, at });
         for (const item of node.items) {
@@ -258,15 +416,28 @@ class Lower {
         return base;
       }
       case "call": {
-        const args = node.args.map(arg => this.expr(arg));
+        const loans: (number | undefined)[] = [];
+        const args = node.args.map(arg => {
+          if (arg.kind !== "borrow") {
+            return node.callee === "print" && managed(arg.type) ? this.borrowed(arg) : this.expr(arg);
+          }
+          const value = this.borrowed(arg.value);
+          loans.push(this.begin(origin(arg.value), arg.at, { callee: arg.callee, parameter: arg.parameter }));
+          return value;
+        });
+        for (const loan of loans) this.keep(loan, at);
         const out = type.kind === "void" ? undefined : this.value(type);
         this.emit({ kind: "call", out, callee: node.callee, args, at });
         return out ?? { id: -1, type: unit };
       }
+      case "borrow": throw new Error("borrow argument must be lowered as part of a call");
     }
   }
+
 }
 
 export function lower(program: HProgram): MProgram {
-  return { structs: program.structs, functions: program.functions.map(fn => new Lower(fn).run()), entry: program.entry };
+  const lowered = { structs: program.structs, functions: program.functions.map(fn => new Lower(fn).run()), entry: program.entry };
+  verifyOwnership(lowered);
+  return lowered;
 }
