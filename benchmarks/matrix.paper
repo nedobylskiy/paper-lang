@@ -1,0 +1,23 @@
+function main(): void {
+    const size = 192;
+    let a: i32[192][192] = zero();
+    let bTransposed: i32[192][192] = zero();
+    for (let row = 0; row < size; row++) {
+        for (let column = 0; column < size; column++) {
+            a[row][column] = row + column;
+            bTransposed[row][column] = column - row;
+        }
+    }
+
+    let total: i64 = 0;
+    for (let row = 0; row < size; row++) {
+        for (let column = 0; column < size; column++) {
+            let cell = 0;
+            for (let k = 0; k < size; k++) {
+                cell += a[row][k] * bTransposed[column][k];
+            }
+            total += cell as i64;
+        }
+    }
+    print(total);
+}

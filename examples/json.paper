@@ -1,0 +1,21 @@
+import { JSON, JsonParseResult } from "std:json";
+import { console } from "std";
+
+struct Point { x: i32; y: i32; }
+
+function main(): void {
+    const point: Point = { x: 3, y: 4 };
+    const encoded = JSON.stringify(point);
+    console.log(encoded);
+
+    const parsed: JsonParseResult = JSON.parse("{\"name\": \"Paper\", \"positions\": [3, 4]}");
+    if (parsed.ok) {
+        console.log(JSON.asString(JSON.get(parsed.value, "name")));
+        console.log(JSON.length(JSON.get(parsed.value, "positions")));
+    }
+
+    const invalid = JSON.parse("{\"positions\": [3,]}");
+    if (!invalid.ok) {
+        console.error(invalid.line, invalid.column, invalid.message);
+    }
+}

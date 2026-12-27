@@ -1,0 +1,10 @@
+import { Math, console } from "std";
+
+pure function hypotenuse(a: f64, b: f64): f64 {
+    return Math.sqrt(a * a + b * b);
+}
+
+function main(): void {
+    console.log("hypotenuse:", hypotenuse(3, 4));
+    console.info("circle area:", Math.PI * Math.pow(2, 2));
+}

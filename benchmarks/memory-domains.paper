@@ -1,0 +1,49 @@
+function makeData(count: usize): i32[] {
+    const data: i32[] = [];
+    for (let i: usize = 0; i < count; i++) {
+        data.push((i % 113) as i32);
+    }
+    return move data;
+}
+
+function checksum(data: i32[]): i64 {
+    let total: i64 = 0;
+    for (let i: usize = 0; i < data.length; i++) {
+        total += data[i] as i64;
+    }
+    return total;
+}
+
+function main(): void {
+    const direct = new HeapMemory();
+    const arena = new ArenaMemory();
+    const opaque = new OpaqueMemory();
+    const tiered = new TieredMemory(16 * 1024);
+
+    memory (direct) {
+        const data = makeData(16384);
+        print(checksum(data));
+    }
+    memory (arena) {
+        const data = makeData(16384);
+        print(checksum(data));
+    }
+    memory (opaque) {
+        const data = makeData(16384);
+        print(checksum(data));
+    }
+    memory (tiered) {
+        const data = makeData(16384);
+        print(checksum(data));
+        // Logical bytes, peak managed RAM, budget, page faults and evictions.
+        print(memoryLogical(tiered));
+        print(memoryPeak(tiered));
+        print(memoryBudget(tiered));
+        print(memoryFaults(tiered));
+        print(memoryEvictions(tiered));
+        print(memoryReadBytes(tiered));
+        print(memoryWriteBytes(tiered));
+    }
+    // Logical bytes left after dropping the dataset.
+    print(memoryLogical(tiered));
+}

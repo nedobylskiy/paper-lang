@@ -1,0 +1,35 @@
+class Document {
+    title: string;
+    numbers: i32[];
+
+    drop(): void {
+        print(this.title);
+    }
+}
+
+function create(title: string): Document {
+    const numbers: i32[] = [1, 2, 3];
+    return new Document(copy title, move numbers);
+}
+
+function main(): void {
+    const arena = new ArenaMemory();
+    const heap = new HeapMemory();
+    let exported: Document;
+
+    memory (arena) {
+        const document = create("arena document");
+        document.numbers.push(4);
+        memory (heap) {
+            const duplicate = copy document;
+            duplicate.numbers[0] = 100;
+            print(duplicate.numbers[0]);
+        }
+        print(document.numbers[0]);
+        exported = copy document;
+    }
+
+    print(exported.numbers.length);
+    print(memoryLogical(arena));
+    print(memoryLogical(heap));
+}

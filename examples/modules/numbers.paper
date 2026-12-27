@@ -1,0 +1,3 @@
+export function triangular(n: i64): i64 {
+    return n * (n + 1) / 2;
+}

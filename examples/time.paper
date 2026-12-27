@@ -1,0 +1,16 @@
+import { console } from "std";
+import { Duration, Time } from "std:time";
+
+pure function fib(n: i32): i64 {
+    if (n < 2) return n as i64;
+    return fib(n - 1) + fib(n - 2);
+}
+
+function main(): void {
+    const start = Time.now();
+    const result = fib(36);
+    const elapsed: Duration = Time.elapsed(start);
+
+    console.log("fib(36)", result);
+    console.log("elapsed ms", Duration.toMilliseconds(elapsed));
+}
