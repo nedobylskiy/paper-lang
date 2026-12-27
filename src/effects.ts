@@ -6,7 +6,7 @@ import { PaperError } from "./syntax.js";
 interface Dependency { callee: number; domain: string }
 interface Summary { direct: Set<string>; calls: Dependency[] }
 
-// These are the only foreign calls exposed as Paper functions in this subset.
+// Contracts for the legacy output intrinsics.
 const nativeContracts = { print: ["io"], writeByte: ["io"] } as const;
 
 function context(domain: Domain): string {
@@ -36,6 +36,7 @@ function collect(program: MProgram, fn: MFunction): Summary {
     if (managed(type)) memory("write", "owner");
     if (type.kind === "promise") direct.add("async");
     if (type.kind === "channel") direct.add("channel");
+    if (type.kind === "thread") direct.add("thread");
     destructors(program, type, calls);
   };
 
@@ -66,6 +67,24 @@ function collect(program: MProgram, fn: MFunction): Summary {
       case "domain.close": memory("write", "selected"); break;
       case "drop": case "channel.release": drop(op.place.type); break;
       case "channel.new": case "channel.close": direct.add("channel"); break;
+      case "lock.acquire": case "lock.release": case "shared.new": case "shared.drop": case "atomic":
+        direct.add("sync");
+        break;
+      case "thread.start":
+        calls.push({ callee: op.callee, domain: "ambient" });
+        direct.add("thread");
+        break;
+      case "thread.join": case "thread.yield": direct.add("thread"); break;
+      case "json": case "json.stringify":
+        if (managed(op.out.type)) memory("allocate", context(op.domain));
+        if (op.kind === "json" || managed(op.input.type)) memory("read", "owner");
+        break;
+      case "time.now": direct.add("time"); break;
+      case "console": direct.add("io"); break;
+      case "foreign":
+        direct.add("unsafe");
+        direct.add("io");
+        break;
       case "call":
         if (typeof op.callee === "number") calls.push({ callee: op.callee, domain: context(op.domain) });
         else for (const effect of nativeContracts[op.callee]) direct.add(effect);
@@ -114,6 +133,12 @@ export function inferEffects(program: MProgram): void {
 
   for (const fn of program.functions) {
     fn.effects = [...summaries[fn.id].direct].sort();
+    if (fn.thread) {
+      const incompatible = fn.effects.filter(effect =>
+        effect === "async" || effect === "local" || effect === "channel" || effect.startsWith("memory."));
+      if (incompatible.length) throw new PaperError(fn.at, "thread function '" + fn.name
+        + "' uses thread-local effects: " + incompatible.join(", "));
+    }
     if (fn.pure && fn.effects.length) {
       throw new PaperError(fn.at, "pure function '" + fn.name + "' has effects: " + fn.effects.join(", "));
     }

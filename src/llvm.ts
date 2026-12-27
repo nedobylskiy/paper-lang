@@ -1,20 +1,32 @@
-import { asyncHandle, intRange, Int, managed, Managed, Type, u8 } from "./hir.js";
+import { sharedAbi } from "./synchronization.js";
+import { handle, intRange, Int, managed, Managed, shared, temporal, Type, u64, u8 } from "./hir.js";
 import { Address, Domain, MFunction, MProgram, Op, Term, Value } from "./mir.js";
 import { bytesOf, NativeMemory, recordLayout, sequenceLayout } from "./native-memory.js";
 import { managers, memoryAbiVersion, memoryCounters } from "./memory-contract.js";
+import { ConsoleStream, jsonShape } from "./stdlib.js";
 import { Span } from "./syntax.js";
 
-export const target = "x86_64-unknown-linux-gnu";
+export const linuxTarget = "x86_64-unknown-linux-gnu";
+export const windowsTarget = "x86_64-w64-windows-gnu";
+export type Target = typeof linuxTarget | typeof windowsTarget;
+
+function errorWrite(windows: boolean): { declaration: string; args: string; signature: string } {
+  return windows
+    ? { declaration: "declare void @paper_write_error(ptr, i64)", args: "", signature: "void @paper_write_error" }
+    : { declaration: "declare i64 @write(i32, ptr, i64)", args: "i32 2, ", signature: "i64 @write" };
+}
 
 function llvmType(type: Type): string {
   switch (type.kind) {
     case "int": return "i" + type.bits;
+    case "instant": case "duration": return "i64";
     case "float": return type.bits === 32 ? "float" : "double";
     case "bool": return "i1";
     case "void": return "void";
     case "array": return "[" + type.length + " x " + llvmType(type.element) + "]";
     case "struct": return recordLayout(type);
-    case "class": case "dynamic": case "string": case "manager": case "promise": case "channel": return "ptr";
+    case "class": case "dynamic": case "string": case "manager": case "promise": case "channel": case "thread":
+    case "mutex": case "rwlock": case "atomic": return "ptr";
   }
 }
 
@@ -44,15 +56,35 @@ const asyncDeclarations = [
   "declare i32 @paper_channel_receive(ptr, ptr, ptr)",
 ];
 
+const synchronizationDeclarations = [
+  "declare ptr @paper_lock_new(i32, i64, ptr, ptr)",
+  "declare ptr @paper_lock_acquire(ptr, i32, ptr)",
+  "declare void @paper_lock_release(ptr, i32, ptr)",
+  "declare ptr @paper_atomic_new(i64, ptr)",
+  "declare i64 @paper_atomic_load(ptr)",
+  "declare void @paper_atomic_store(ptr, i64)",
+  "declare i64 @paper_atomic_swap(ptr, i64)",
+  "declare i32 @paper_atomic_compareExchange(ptr, i64, i64)",
+  "declare void @paper_shared_retain(ptr)",
+  "declare void @paper_shared_release(ptr)",
+  "declare ptr @paper_thread_frame_new(i64, ptr)",
+  "declare ptr @paper_thread_start(ptr, ptr, i64, ptr)",
+  "declare void @paper_thread_join(ptr, ptr, ptr)",
+  "declare void @paper_thread_yield()",
+];
+
 class LLVM {
   private readonly strings = new Map<string, { name: string; size: number; definition: string }>();
   readonly declarations = new Set<string>();
   readonly memory: NativeMemory;
+  private readonly jsonDescriptors = new Map<Type, string>();
   private readonly dropCallbacks = new Map<string, string>();
 
-  constructor(private readonly program: MProgram) {
-    this.memory = new NativeMemory(program.structs, llvmType, this.declarations, program.domains);
+  constructor(private readonly program: MProgram, private readonly target: Target) {
+    this.memory = new NativeMemory(program.structs, llvmType, this.declarations, program.domains, errorWrite(this.windows));
   }
+
+  get windows(): boolean { return this.target === windowsTarget; }
 
   get domains(): boolean { return this.program.domains; }
 
@@ -79,6 +111,57 @@ class LLVM {
     return name;
   }
 
+  jsonDescriptor(type: Type): string {
+    const cached = this.jsonDescriptors.get(type);
+    if (cached) return cached;
+    const name = "@paper.json.shape." + this.jsonDescriptors.size;
+    this.jsonDescriptors.set(type, name);
+    this.declarations.add("%paper.json.shape = type { i32, i32, i64, i64, ptr }");
+    let kind: keyof typeof jsonShape;
+    let bits = 0;
+    let count = 0;
+    let stride = "0";
+    let data = "null";
+    switch (type.kind) {
+      case "bool": case "string": kind = type.kind; break;
+      case "int":
+        kind = type.signed ? "signed" : "unsigned";
+        bits = type.bits;
+        break;
+      case "float":
+        kind = "float";
+        bits = type.bits;
+        break;
+      case "class": kind = "value"; break;
+      case "array": case "dynamic":
+        kind = type.kind;
+        count = type.kind === "array" ? type.length : 0;
+        stride = type.kind === "array" ? bytesOf(llvmType(type.element)) : this.memory.elementSize(type.element);
+        data = this.jsonDescriptor(type.element);
+        break;
+      case "struct": {
+        kind = "record";
+        const fields = this.program.structs[type.id].fields;
+        count = fields.length;
+        if (count) {
+          const fieldType = "{ ptr, i64, ptr }";
+          data = name + ".fields";
+          const entries = fields.map((field, index) => {
+            const offset = "ptrtoint (ptr getelementptr (" + llvmType(type) + ", ptr null, i32 0, i32 " + index + ") to i64)";
+            return fieldType + " { ptr " + this.string(field.name).name + ", i64 " + offset
+              + ", ptr " + this.jsonDescriptor(field.type) + " }";
+          });
+          this.declarations.add(data + " = private constant [" + count + " x " + fieldType + "] [" + entries.join(", ") + "]");
+        }
+        break;
+      }
+      default: throw new Error("unsupported JSON descriptor");
+    }
+    this.declarations.add(name + " = private constant %paper.json.shape { i32 " + jsonShape[kind]
+      + ", i32 " + bits + ", i64 " + count + ", i64 " + stride + ", ptr " + data + " }");
+    return name;
+  }
+
   private asyncMain(main: MFunction, fn: string): string {
     const site = this.string(main.at.file + ":" + main.at.line + ":" + main.at.column).name;
     const returnsInt = main.result.kind !== "void";
@@ -91,24 +174,61 @@ class LLVM {
       "  ret i32 " + (returnsInt ? "%exit" : "%run"), "}"].join("\n");
   }
 
+  private threadFunctions(fn: MFunction): string {
+    const frame = "%paper.thread.frame." + fn.id;
+    const start = "@paper.thread.start." + fn.id;
+    const step = "@paper.thread.run." + fn.id;
+    const voidResult = fn.result.kind === "void";
+    const result = voidResult ? "i8" : llvmType(fn.result);
+    const parameters = fn.params.map(arg => llvmType(arg.type));
+    const signature = parameters.map((type, index) => type + " %arg" + index);
+    const startLines = [
+      frame + " = type { " + [result, ...parameters].join(", ") + " }",
+      "define internal ptr " + start + "(ptr %site" + (signature.length ? ", " + signature.join(", ") : "") + ") {",
+      "  %frame = call ptr @paper_thread_frame_new(i64 " + bytesOf(frame) + ", ptr %site)",
+    ];
+    const stepLines = ["define internal void " + step + "(ptr %frame) {"];
+    fn.params.forEach((value, index) => {
+      const field = "  %slot" + index + " = getelementptr " + frame + ", ptr %frame, i32 0, i32 " + (index + 1);
+      const arg = "%arg" + index;
+      if (shared(value.type)) startLines.push("  call void @paper_shared_retain(ptr " + arg + ")");
+      startLines.push(field, "  store " + signature[index] + ", ptr %slot" + index);
+      stepLines.push(field, "  " + arg + " = load " + parameters[index] + ", ptr %slot" + index);
+    });
+    startLines.push("  %thread = call ptr @paper_thread_start(ptr %frame, ptr " + step + ", i64 "
+        + (voidResult ? "0" : bytesOf(result)) + ", ptr %site)",
+      "  ret ptr %thread", "}");
+    const args = this.domains ? ["ptr null", ...signature] : signature;
+    stepLines.push("  " + (voidResult ? "call void" : "%result = call " + result)
+      + " @paper.fn." + fn.id + "(" + args.join(", ") + ")");
+    if (!voidResult) stepLines.push("  store " + result + " %result, ptr %frame");
+    fn.params.forEach((value, index) => {
+      if (shared(value.type)) stepLines.push("  call void @paper_shared_release(ptr %arg" + index + ")");
+    });
+    stepLines.push("  ret void", "}");
+    return [...startLines, "", ...stepLines].join("\n");
+  }
+
   module(): string {
     const program = this.program;
     const structs = program.structs.map(record =>
       recordLayout(record.type) + " = type { " + record.fields.map(field => llvmType(field.type)).join(", ") + " }");
     const functions = program.functions.map(fn => new FunctionLLVM(this, fn).run());
+    const threads = program.functions.filter(fn => fn.thread).map(fn => this.threadFunctions(fn));
     const runtime = this.memory.definitions();
     const main = program.functions[program.entry];
     const fn = "@paper.fn." + main.id + (program.domains ? "(ptr null)" : "()");
     const wrapper = main.async ? this.asyncMain(main, fn) : main.result.kind === "void"
       ? "define i32 @main() {\n  call void " + fn + "\n  ret i32 0\n}"
       : "define i32 @main() {\n  %status = call i32 " + fn + "\n  ret i32 %status\n}";
-    return ['target triple = "' + target + '"', ...structs, ...runtime.layouts,
+    return ['target triple = "' + this.target + '"', ...structs, ...runtime.layouts,
       ...Array.from(this.strings.values(), s => s.definition),
-      ...(program.async ? asyncDeclarations : []), ...this.declarations, ...runtime.functions,
+      ...(program.async ? asyncDeclarations : []), ...(program.synchronization ? synchronizationDeclarations : []),
+      ...this.declarations, ...runtime.functions,
       ...Array.from(this.dropCallbacks, ([drop, name]) =>
         "define internal void " + name + "(ptr %slot) {\n  %value = load ptr, ptr %slot\n"
         + "  store ptr null, ptr %slot\n  call void " + drop + "(ptr %value)\n  ret void\n}"),
-      ...functions, wrapper].join("\n\n") + "\n";
+      ...functions, ...threads, wrapper].join("\n\n") + "\n";
   }
 }
 
@@ -139,7 +259,7 @@ class FunctionLLVM {
       if (block.id === 0 && !this.fn.async) {
         for (const slot of this.fn.slots) {
           this.emit(this.reg(slot) + " = alloca " + llvmType(slot.type));
-          if (managed(slot.type) || slot.type.kind === "manager" || asyncHandle(slot.type)) {
+          if (managed(slot.type) || slot.type.kind === "manager" || handle(slot.type)) {
             this.emit("store ptr null, ptr " + this.reg(slot));
           }
         }
@@ -175,6 +295,7 @@ class FunctionLLVM {
     // Parameter slots are the first frame slots, in declaration order.
     this.fn.params.forEach((value, index) => {
       if (value.type.kind === "channel") lines.push("  call void @paper_channel_retain(" + this.typed(value) + ")");
+      if (shared(value.type)) lines.push("  call void @paper_shared_retain(" + this.typed(value) + ")");
       lines.push("  %param" + index + " = " + this.field(index + 2),
         "  store " + this.typed(value) + ", ptr %param" + index);
     });
@@ -264,11 +385,12 @@ class FunctionLLVM {
     const bad = "fail" + id;
     const good = "ok" + id;
     const str = this.module.string(at.file + ":" + at.line + ":" + at.column + ": runtime error: " + message + "\n");
-    this.module.declarations.add("declare i64 @write(i32, ptr, i64)");
+    const write = errorWrite(this.module.windows);
+    this.module.declarations.add(write.declaration);
     this.module.declarations.add("declare void @exit(i32) noreturn");
     this.emit("br i1 " + invalid + ", label %" + bad + ", label %" + good);
     this.lines.push(bad + ":");
-    this.emit("call i64 @write(i32 2, ptr " + str.name + ", i64 " + (str.size - 1) + ")");
+    this.emit("call " + write.signature + "(" + write.args + "ptr " + str.name + ", i64 " + (str.size - 1) + ")");
     this.emit("call void @exit(i32 1)");
     this.emit("unreachable");
     this.lines.push(good + ":");
@@ -277,6 +399,44 @@ class FunctionLLVM {
   private operation(op: Op): void {
     switch (op.kind) {
       case "lifetime": break;
+      case "lock.acquire":
+        this.emit(this.reg(op.out) + " = call ptr @paper_lock_acquire(" + this.typed(op.lock)
+          + ", i32 " + Number(op.read) + ", ptr " + this.site(op.at) + ")");
+        break;
+      case "lock.release":
+        this.emit("call void @paper_lock_release(" + this.typed(op.lock)
+          + ", i32 " + Number(op.read) + ", ptr " + this.site(op.at) + ")");
+        break;
+      case "shared.new": {
+        if (op.sharedKind === "atomic") {
+          const loaded = this.tmp();
+          this.load(op.initial, loaded, op.at);
+          const initial = this.atomicBits(loaded, op.initial.type);
+          this.emit(this.reg(op.out) + " = call ptr @paper_atomic_new(i64 " + initial + ", ptr " + this.site(op.at) + ")");
+        } else {
+          this.emit(this.reg(op.out) + " = call ptr @paper_lock_new(i32 " + sharedAbi[op.sharedKind]
+            + ", i64 " + bytesOf(llvmType(op.initial.type)) + ", ptr " + this.reg(op.initial) + ", ptr " + this.site(op.at) + ")");
+        }
+        break;
+      }
+      case "shared.drop": {
+        const value = this.tmp();
+        this.load(op.place, value, op.at);
+        this.store(op.place, "null", op.at);
+        this.emit("call void @paper_shared_release(ptr " + value + ")");
+        break;
+      }
+      case "atomic": this.atomic(op); break;
+      case "thread.start": {
+        const args = ["ptr " + this.site(op.at), ...op.args.map(arg => this.typed(arg))];
+        this.emit(this.reg(op.out) + " = call ptr @paper.thread.start." + op.callee + "(" + args.join(", ") + ")");
+        break;
+      }
+      case "thread.join":
+        this.emit("call void @paper_thread_join(" + this.typed(op.handle) + ", ptr "
+          + (op.result ? this.reg(op.result) : "null") + ", ptr " + this.site(op.at) + ")");
+        break;
+      case "thread.yield": this.emit("call void @paper_thread_yield()"); break;
       case "channel.new":
         this.emit(this.reg(op.out) + " = call ptr @paper_channel_new(" + this.typed(op.capacity) + ", i64 "
           + bytesOf(llvmType(op.element)) + ", ptr " + this.module.dropCallback(op.element)
@@ -367,8 +527,14 @@ class FunctionLLVM {
         const value = this.tmp();
         this.load(op.place, value, op.at);
         this.store(op.place, "null", op.at);
-        const drop = op.place.type.kind === "promise" ? "@paper_task_drop" : this.module.memory.drop(op.place.type as Managed);
-        this.emit("call void " + drop + "(ptr " + value + ")");
+        switch (op.place.type.kind) {
+          case "promise": this.emit("call void @paper_task_drop(ptr " + value + ")"); break;
+          case "thread":
+            this.emit("call void @paper_thread_join(ptr " + value + ", ptr null, ptr " + this.site(op.at) + ")");
+            break;
+          default:
+            this.emit("call void " + this.module.memory.drop(op.place.type as Managed) + "(ptr " + value + ")");
+        }
         break;
       }
       case "constant":
@@ -447,6 +613,19 @@ class FunctionLLVM {
       case "binary": this.binary(op); break;
       case "cast": this.cast(op.out, op.value, op.at); break;
       case "call": this.call(op); break;
+      case "math": this.math(op); break;
+      case "json": this.json(op); break;
+      case "json.stringify":
+        this.module.declarations.add("declare ptr @paper_json_stringify(ptr, ptr, ptr, ptr)");
+        this.emit(this.reg(op.out) + " = call ptr @paper_json_stringify(ptr " + this.reg(op.input) + ", ptr "
+          + this.module.jsonDescriptor(op.input.type) + ", ptr " + this.domain(op.domain) + ", ptr " + this.site(op.at) + ")");
+        break;
+      case "time.now":
+        this.module.declarations.add("declare i64 @paper_monotonic_now(ptr)");
+        this.emit(this.reg(op.out) + " = call i64 @paper_monotonic_now(ptr " + this.site(op.at) + ")");
+        break;
+      case "foreign": this.foreign(op); break;
+      case "console": this.console(op.stream, op.args, op.at); break;
     }
   }
 
@@ -581,7 +760,7 @@ class FunctionLLVM {
   }
 
   private binary(op: Extract<Op, { kind: "binary" }>): void {
-    const type = op.left.type;
+    const type = temporal(op.left.type) ? u64 : op.left.type;
     const t = llvmType(type);
     const lhs = this.reg(op.left);
     const rhs = this.reg(op.right);
@@ -679,58 +858,168 @@ class FunctionLLVM {
       this.emit(result + "call " + type + " @paper.fn." + op.callee + "(" + args.join(", ") + ")");
       return;
     }
-    const value = op.args[0];
-    const type = value.type;
     if (op.callee === "writeByte") {
       this.module.declarations.add("declare i32 @putchar(i32)");
-      this.emit("call i32 @putchar(i32 " + this.extend(value, 32) + ")");
+      this.emit("call i32 @putchar(i32 " + this.extend(op.args[0], 32) + ")");
       return;
     }
+    if (this.module.domains && op.args[0].type.kind === "string") {
+      this.emit("call void @paper_sequence_print(" + this.typed(op.args[0]) + ", ptr " + this.site(op.at) + ")");
+      return;
+    }
+    this.console("stdout", op.args, op.at);
+  }
+
+  private atomicBits(value: string, type: Type): string {
+    if (llvmType(type) === "i64") return value;
+    const wide = this.tmp();
+    this.emit(wide + " = zext " + llvmType(type) + " " + value + " to i64");
+    return wide;
+  }
+
+  private atomic(op: Extract<Op, { kind: "atomic" }>): void {
+    const args = [this.typed(op.object), ...op.args.map(arg => "i64 " + this.atomicBits(this.reg(arg), arg.type))];
+    const fn = "@paper_atomic_" + op.operation + "(" + args.join(", ") + ")";
+    if (op.operation === "store") {
+      this.emit("call void " + fn);
+      return;
+    }
+    const wide = this.tmp();
+    const out = op.out!;
+    if (op.operation === "compareExchange") {
+      this.emit(wide + " = call i32 " + fn);
+      this.emit(this.reg(out) + " = icmp ne i32 " + wide + ", 0");
+    } else if (llvmType(out.type) === "i64") {
+      this.emit(this.reg(out) + " = call i64 " + fn);
+    } else {
+      this.emit(wide + " = call i64 " + fn);
+      this.emit(this.reg(out) + " = trunc i64 " + wide + " to " + llvmType(out.type));
+    }
+  }
+
+  private json(op: Extract<Op, { kind: "json" }>): void {
+    const method = op.method.replace(/[A-Z]/g, c => "_" + c.toLowerCase());
+    const name = "@paper_json_" + method;
+    const args = op.args.map(arg => this.typed(arg));
+    const parameterTypes = op.args.map(arg => llvmType(arg.type));
+    if (managed(op.out.type)) {
+      args.push("ptr " + this.domain(op.domain));
+      parameterTypes.push("ptr");
+    }
+    args.push("ptr " + this.site(op.at));
+    parameterTypes.push("ptr");
+    const isBool = op.out.type.kind === "bool";
+    const type = isBool ? "i32" : llvmType(op.out.type);
+    const out = isBool ? this.tmp() : this.reg(op.out);
+    this.module.declarations.add("declare " + type + " " + name + "(" + parameterTypes.join(", ") + ")");
+    this.emit(out + " = call " + type + " " + name + "(" + args.join(", ") + ")");
+    if (isBool) this.emit(this.reg(op.out) + " = icmp ne i32 " + out + ", 0");
+  }
+
+  private math(op: Extract<Op, { kind: "math" }>): void {
+    if (op.symbol === "paper.math.round") {
+      // Floor plus a half-step implements ties toward +infinity, even just below 0.5.
+      const base = this.tmp();
+      const fraction = this.tmp();
+      const up = this.tmp();
+      const next = this.tmp();
+      const rounded = this.tmp();
+      const input = this.typed(op.args[0]);
+      this.module.declarations.add("declare double @llvm.floor.f64(double)");
+      this.module.declarations.add("declare double @llvm.copysign.f64(double, double)");
+      this.emit(base + " = call double @llvm.floor.f64(" + input + ")");
+      this.emit(fraction + " = fsub " + input + ", " + base);
+      this.emit(up + " = fcmp oge double " + fraction + ", 5.000000e-01");
+      this.emit(next + " = fadd double " + base + ", 1.000000e+00");
+      this.emit(rounded + " = select i1 " + up + ", double " + next + ", double " + base);
+      this.emit(this.reg(op.out) + " = call double @llvm.copysign.f64(double " + rounded + ", " + input + ")");
+      return;
+    }
+    this.module.declarations.add("declare double @" + op.symbol + "(" + op.args.map(() => "double").join(", ") + ")");
+    this.emit(this.reg(op.out) + " = call double @" + op.symbol + "(" + op.args.map(arg => this.typed(arg)).join(", ") + ")");
+  }
+
+  private cExtension(type: Type): string {
+    if (type.kind === "bool") return "zeroext ";
+    if (!this.module.windows && type.kind === "int" && type.bits < 32) return type.signed ? "signext " : "zeroext ";
+    return "";
+  }
+
+  private foreign(op: Extract<Op, { kind: "foreign" }>): void {
+    const { binding, at } = op;
+    const cache = "@paper.extern." + binding.id;
+    this.module.declarations.add(cache + " = internal global ptr null, align 8");
+    this.module.declarations.add("declare ptr @paper_foreign_symbol(ptr, ptr, ptr, ptr)");
+    const pointer = this.tmp();
+    this.emit(pointer + " = call ptr @paper_foreign_symbol(ptr " + cache
+      + ", ptr " + this.module.string(binding.library).name + ", ptr " + this.module.string(binding.symbol).name
+      + ", ptr " + this.site(at) + ")");
+    const args = op.args.map(arg => llvmType(arg.type) + " " + this.cExtension(arg.type) + this.reg(arg));
+    const result = op.out ? this.reg(op.out) + " = " : "";
+    this.emit(result + "call " + this.cExtension(binding.result) + llvmType(binding.result)
+      + " " + pointer + "(" + args.join(", ") + ")");
+  }
+
+  private console(stream: ConsoleStream, args: Value[], at: Span): void {
+    const file = this.tmp();
+    if (this.module.windows) {
+      this.module.declarations.add("declare ptr @paper_console_stream(i32)");
+      this.emit(file + " = call ptr @paper_console_stream(i32 " + (stream === "stderr" ? 1 : 0) + ")");
+    } else {
+      this.module.declarations.add("@" + stream + " = external global ptr");
+      this.emit(file + " = load ptr, ptr @" + stream);
+    }
+    this.module.declarations.add("declare i32 @fputc(i32, ptr)");
+    args.forEach((value, index) => {
+      if (index) this.emit("call i32 @fputc(i32 32, ptr " + file + ")");
+      this.printValue(file, value, at);
+    });
+    this.emit("call i32 @fputc(i32 10, ptr " + file + ")");
+  }
+
+  private printValue(stream: string, value: Value, at: Span): void {
+    const type = value.type;
     if (type.kind === "bool") {
-      this.module.declarations.add("declare i32 @puts(ptr)");
+      this.module.declarations.add("declare i32 @fputs(ptr, ptr)");
       const yes = this.module.string("true").name;
       const no = this.module.string("false").name;
       const text = this.tmp();
       this.emit(text + " = select " + this.typed(value) + ", ptr " + yes + ", ptr " + no);
-      this.emit("call i32 @puts(ptr " + text + ")");
+      this.emit("call i32 @fputs(ptr " + text + ", ptr " + stream + ")");
       return;
     }
     if (type.kind === "string") {
       if (this.module.domains) {
-        this.emit("call void @paper_sequence_print(" + this.typed(value) + ", ptr " + this.site(op.at) + ")");
+        this.module.declarations.add("declare void @paper_sequence_write(ptr, ptr, ptr)");
+        this.emit("call void @paper_sequence_write(" + this.typed(value) + ", ptr " + stream + ", ptr " + this.site(at) + ")");
         return;
       }
-      this.module.declarations.add("@stdout = external global ptr");
       this.module.declarations.add("declare i64 @fwrite(ptr, i64, i64, ptr)");
-      this.module.declarations.add("declare i32 @putchar(i32)");
       const empty = this.module.string("").name;
       const length = this.tmp();
       const zero = this.tmp();
-      const stream = this.tmp();
       const bytes = this.buffer(this.reg(value));
       const text = this.tmp();
       this.emit(length + " = load i64, ptr " + this.reg(value));
       this.emit(zero + " = icmp eq i64 " + length + ", 0");
       this.emit(text + " = select i1 " + zero + ", ptr " + empty + ", ptr " + bytes);
-      this.emit(stream + " = load ptr, ptr @stdout");
       this.emit("call i64 @fwrite(ptr " + text + ", i64 1, i64 " + length + ", ptr " + stream + ")");
-      this.emit("call i32 @putchar(i32 10)");
       return;
     }
-    this.module.declarations.add("declare i32 @printf(ptr, ...)");
+    this.module.declarations.add("declare i32 @fprintf(ptr, ptr, ...)");
     if (type.kind === "int") {
-      const format = this.module.string(type.signed ? "%lld\n" : "%llu\n").name;
-      this.emit("call i32 (ptr, ...) @printf(ptr " + format + ", i64 " + this.extend(value, 64) + ")");
+      const format = this.module.string(type.signed ? "%lld" : "%llu").name;
+      this.emit("call i32 (ptr, ptr, ...) @fprintf(ptr " + stream + ", ptr " + format + ", i64 " + this.extend(value, 64) + ")");
     } else if (type.kind === "float") {
-      const format = this.module.string(type.bits === 32 ? "%.9g\n" : "%.17g\n").name;
+      const format = this.module.string(type.bits === 32 ? "%.9g" : "%.17g").name;
       let passed = this.reg(value);
       if (type.bits === 32) {
         passed = this.tmp();
         this.emit(passed + " = fpext " + this.typed(value) + " to double");
       }
-      this.emit("call i32 (ptr, ...) @printf(ptr " + format + ", double " + passed + ")");
+      this.emit("call i32 (ptr, ptr, ...) @fprintf(ptr " + stream + ", ptr " + format + ", double " + passed + ")");
     }
   }
 }
 
-export function emitLLVM(program: MProgram): string { return new LLVM(program).module(); }
+export function emitLLVM(program: MProgram, target: Target = linuxTarget): string { return new LLVM(program, target).module(); }

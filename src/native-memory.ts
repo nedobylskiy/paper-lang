@@ -10,7 +10,7 @@ export function bytesOf(layout: string): string {
   return "ptrtoint (ptr getelementptr (" + layout + ", ptr null, i64 1) to i64)";
 }
 
-const allocation = `define internal ptr @paper.alloc(i64 %count, i64 %size, ptr %message, i64 %messageLen) {
+const allocation = (write: { signature: string; args: string }) => `define internal ptr @paper.alloc(i64 %count, i64 %size, ptr %message, i64 %messageLen) {
 entry:
   %ptr = call ptr @calloc(i64 %count, i64 %size)
   %failed = icmp eq ptr %ptr, null
@@ -24,7 +24,7 @@ ok:
 
 define internal void @paper.alloc.fail(ptr %message, i64 %messageLen) noreturn {
 entry:
-  call i64 @write(i32 2, ptr %message, i64 %messageLen)
+  call ${write.signature}(${write.args}ptr %message, i64 %messageLen)
   call void @exit(i32 1)
   unreachable
 }`;
@@ -115,6 +115,7 @@ export class NativeMemory {
     private readonly llvmType: (type: Type) => string,
     private readonly declarations: Set<string>,
     private readonly domains: boolean,
+    private readonly errorWrite: { declaration: string; signature: string; args: string },
   ) {}
 
   allocate(type: Managed): string {
@@ -341,10 +342,10 @@ export class NativeMemory {
     if (!this.used) return { layouts: [], functions: [] };
     this.declarations.add("declare ptr @calloc(i64, i64)");
     this.declarations.add("declare void @free(ptr)");
-    this.declarations.add("declare i64 @write(i32, ptr, i64)");
+    this.declarations.add(this.errorWrite.declaration);
     this.declarations.add("declare void @exit(i32) noreturn");
     if (this.sequence) this.declarations.add("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)");
     return { layouts: this.sequence ? [sequenceLayout + " = type { i64, i64, ptr }"] : [],
-      functions: [allocation, ...(this.sequence ? [sequences] : []), ...this.generated.values()] };
+      functions: [allocation(this.errorWrite), ...(this.sequence ? [sequences] : []), ...this.generated.values()] };
   }
 }

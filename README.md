@@ -40,7 +40,7 @@ The specification describes the full language and its roadmap. This repository i
 
 ## Quick start
 
-Use Node.js 20+ and Clang 17+ with a Linux x86-64 C toolchain. The compiler runs on Node.js and the generated binaries use the native system libraries. The compiler was tested with Node.js 24 and Clang 19. Set `PAPER_CLANG` if Clang is installed under a versioned name or outside `PATH`.
+Use Node.js 20+ and Clang 17+ with a C toolchain for the target. Native targets are Linux x86-64 and Windows x86-64 with MinGW. The CLI defaults to the host target. Set `PAPER_CLANG` to a versioned Clang or a target-specific Clang driver, such as the one supplied by LLVM-MinGW.
 
 ```sh
 npm ci
@@ -53,11 +53,11 @@ npm run paper -- build examples/points.paper -O2 -o points
 ./points
 ```
 
-`emit-ir` accepts `hir`, `mir` and `llvm`. HIR and MIR are readable JSON dumps with source positions. Use `build --emit llvm-ir` to write the LLVM text to a file. Build and run default to `-O0`. The current target is `x86_64-unknown-linux-gnu`.
+`emit-ir` accepts `hir`, `mir` and `llvm`. HIR and MIR are readable JSON dumps with source positions. Use `build --emit llvm-ir` to write the LLVM text to a file. Build and run default to `-O0`. Use `--target x86_64-unknown-linux-gnu` or `--target x86_64-w64-windows-gnu` with `build` or `emit-ir`. `run` builds and executes for the host.
 
 ## Supported language subset
 
-- Each `.paper` file is a module containing functions, structs and named relative imports. Declarations must be exported to be visible to another module. The entry file defines `main(): void` or `main(): i32`. The latter returns the process exit status.
+- Each `.paper` file is a module containing declarations and named imports from relative modules or the standard library. Declarations must be exported to be visible to another module. The entry file defines `main(): void` or `main(): i32`. The latter returns the process exit status.
 - Functions support calls and recursion. Annotate parameter types and use an explicit return type when recursive return inference cannot resolve a signature. Local bindings support `let`, `const` and inferred types, including `auto`. A `let` with an explicit type can omit its initializer. The compiler checks that an assignment precedes every read on every reachable path.
 - Scalars are `bool`, `i8` through `i64`, `u8` through `u64`, `isize`, `usize`, `f32` and `f64`. Target-sized integers are 64-bit. A numeric literal can take the expected type. Without context, integer literals use `i32` when they fit and otherwise `i64`. Fractional and exponent literals use `f64`. Numeric operands must have the same type after contextual typing. Use `as` for checked integer conversions and for integer-to-float or float-to-float conversions. Parenthesize a cast when it is an operand of arithmetic.
 - Integers trap on overflow, division or remainder by zero, and signed minimum divided by or taken modulo `-1`. Floating-point operations use IEEE values, including infinities and NaNs, without fast-math flags. Comparisons, Boolean short-circuiting, `if`, `while`, C-style `for`, `break` and `continue` are supported. Conditions require `bool`. Simple statements end in semicolons.
@@ -97,6 +97,97 @@ The counters `memoryResident`, `memoryPeak`, `memoryLogical`, `memoryFaults`, `m
 - Native builds link the executor automatically. When linking emitted LLVM text or bitcode yourself, include `runtime/async.c` for programs with async functions and `runtime/memory.c` when they also use explicit memory domains.
 
 Run the ownership-transferring [producer/consumer example](examples/pipeline.paper) with `npm run paper -- run examples/pipeline.paper -O2`.
+
+## OS threads and synchronization
+
+Use `spawn(worker(args))` to run a `thread function` on an OS thread. The result is a linear `Thread<T>`. `join(thread)` consumes the handle and returns the worker's result. Scope exit joins any remaining handles and discards their results. `yieldThread()` yields the current OS thread. Thread entry points and their callees can work on copyable data and shared synchronization handles. The compiler rejects code that would access a managed memory domain, invoke a local function, or use the cooperative executor. Foreign functions called in an `unsafe` block must uphold the caller's thread-safety requirements.
+
+```typescript
+thread function add(counter: Mutex<i32>): void {
+    lock (counter) as value {
+        value += 1;
+    }
+}
+
+function main(): void {
+    const counter = new Mutex<i32>(0);
+    const first = spawn(add(counter));
+    const second = spawn(add(counter));
+    join(first);
+    join(second);
+    lock (counter) as value {
+        print(value);
+    }
+}
+```
+
+- `Mutex<T>` and `RwLock<T>` hold a copyable value. `lock (handle) as value { ... }` grants exclusive access. `lock read (handle) as value { ... }` grants shared read access to an `RwLock<T>`. Scope exit releases the lock, including on return, break, or continue. Guard bindings are lexical and cannot cross `await`. Lock acquisition and join can block the calling OS thread.
+- `Atomic<T>` supports integers and `bool`. Its `load()`, `store(value)`, `swap(value)` and `compareExchange(expected, replacement)` are sequentially consistent. `swap` returns the previous value. `compareExchange` returns whether the exchange took place.
+- A synchronization handle uses a `const` constructor binding. Passing it to an OS thread or an async task retains a reference for that worker. Operations infer `sync` or `thread` effects. Linux uses POSIX threads, mutexes and read/write locks. Windows uses CRT threads and SRW locks.
+
+Native builds link the synchronization runtime automatically. For manually linked IR or bitcode, include `runtime/synchronization.c` and use `-pthread` on Linux.
+
+## Standard library
+
+Use `import { Math, console } from "std";` to import these namespaces. `std:math` exports `Math` and `std:console` exports `console`. Imports support aliases.
+
+- `Math` exposes the constants `PI`, `E`, `LN2`, `LN10`, `LOG2E`, `LOG10E`, `SQRT1_2` and `SQRT2`. Functions take and return `f64`, so use an explicit cast for integer variables. Available functions are `abs`, `sqrt`, `pow`, `exp`, `log`, `log2`, `log10`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `floor`, `ceil`, `trunc`, `round`, `min` and `max`. `round` breaks ties toward positive infinity and preserves negative zero. `min` and `max` accept two arguments and propagate NaN. Math functions can be called from `pure` functions.
+- `console.log(...)` and `console.info(...)` write to stdout. `console.warn(...)` and `console.error(...)` write to stderr. Each accepts zero or more scalar or string arguments, writes single spaces between arguments, and ends with a newline. Calls infer the `io` effect.
+
+Run the [standard library example](examples/stdlib.paper) with `npm run paper -- run examples/stdlib.paper`.
+
+### Monotonic time
+
+Import `Time`, `Instant` and `Duration` from `std:time` or `std`. Use `Time.now()` to sample a system-wide monotonic clock, `Time.elapsed(start)` to measure from an earlier instant to now, and `Time.between(start, end)` to subtract two samples. `Instant` values from the same clock support comparisons and carry no calendar or wall-clock meaning. Clock reads infer the `time` effect. `Time.between` and duration arithmetic work in `pure` functions. Subtracting a later instant from an earlier one traps on underflow.
+
+A `Duration` is a nonnegative interval stored in nanoseconds. Construct one with `Duration.fromNanoseconds(n)`, `fromMilliseconds(n)` or `fromSeconds(n)`, each taking a `u64`. Durations support comparisons and checked addition and subtraction. `Duration.toNanoseconds(d)` returns an exact `u64`. `toMilliseconds(d)` and `toSeconds(d)` return fractional `f64` values.
+
+Run the [timing example](examples/time.paper) with `npm run paper -- run examples/time.paper -O2`. When manually linking IR or bitcode containing clock reads, include `runtime/time.c`.
+
+### JSON
+
+Import `JSON`, `JsonValue` and `JsonParseResult` from `std:json` or `std`. `JSON.parse(text)` returns a `JsonParseResult`. Check `ok` before using its `value`. A failure carries a message, a zero-based UTF-8 byte `offset`, and one-based `line` and byte `column` values. Parsing validates number syntax, UTF-8 and Unicode escapes and accepts up to 128 levels of nesting.
+
+```typescript
+import { JSON } from "std:json";
+import { console } from "std";
+
+function main(): void {
+    const parsed = JSON.parse("{\"name\": \"Paper\"}");
+    if (parsed.ok) {
+        console.log(JSON.asString(JSON.get(parsed.value, "name")));
+    } else {
+        console.error(parsed.line, parsed.column, parsed.message);
+    }
+}
+```
+
+- `JSON.kind(value)` returns one of `JSON.Null`, `Boolean`, `Number`, `String`, `Array` or `Object` in the `JSON` namespace. Use `get` and `has` for object keys, and `at` and `length` for arrays. `get` and `at` return JSON null for missing entries. For repeated keys, `get` uses the last occurrence. `asString` and `asBool` extract scalar values, and `numberText` gives the original spelling, including integers larger than a double can represent exactly.
+- `JSON.stringify` produces compact JSON from a `JsonValue`, a Paper string, a Boolean, a number, a supported struct, or an array of supported values. Parsed values preserve number spelling and object key order. Paper integer values serialize exactly and nonfinite floats serialize as JSON null.
+- JSON values own their text in the active memory domain. Copying content to another domain follows the source domain's export policy. When manually linking IR or bitcode containing JSON operations, include `runtime/json.c` and `runtime/memory.c`.
+
+Run the [JSON example](examples/json.paper) with `npm run paper -- run examples/json.paper`.
+
+## Native shared libraries
+
+Declare a function using its C ABI signature and the shared library that exports it. An optional `as` clause sets the native symbol name.
+
+```typescript
+import { console } from "std";
+extern function add(a: i32, b: i32): i32 from "./libcalc.so" as "calc_add";
+
+function main(): void {
+    unsafe {
+        console.log(add(20, 22));
+    }
+}
+```
+
+For Windows use a DLL exporting the same C ABI, for example `from "./calc.dll" as "calc_add"`. To cross-compile from Linux, use the LLVM-MinGW driver with `PAPER_CLANG=/path/to/x86_64-w64-mingw32-clang npm run paper -- build example.paper --target x86_64-w64-windows-gnu`.
+
+The loader resolves symbols on first call and keeps loaded libraries until process exit. Explicit relative paths are resolved from the executable's working directory. Bare library names use the OS loader's search path. A missing library or symbol reports a source location and exits with status 1. `export extern function` lets other Paper modules import the declaration.
+
+The FFI supports fixed C signatures with `bool` (C `_Bool`), fixed-width integers, `isize`/`usize`, `f32`, and `f64`. Results may also be `void`. For C++ libraries, export a C ABI wrapper. The author of the Paper declaration is responsible for matching the actual ABI. Foreign calls require an `unsafe` block and carry both `io` and `unsafe` effects. When linking emitted LLVM text or bitcode yourself, include `runtime/platform.c` for FFI or a Windows build, plus `-ldl` for FFI on Linux and the usual `-lm`.
 
 ## Examples and benchmarks
 

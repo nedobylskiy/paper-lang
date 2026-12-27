@@ -1,5 +1,7 @@
+import type { AtomicMethod, SharedKind } from "./synchronization.js";
 import { inferEffects } from "./effects.js";
-import { bool, HBlock, HExpr, HFunction, HProgram, HStmt, Local, managed, origin, ownsValue, Place, Projection, Type, unit } from "./hir.js";
+import type { ConsoleStream, JsonMethod } from "./stdlib.js";
+import { bool, ForeignBinding, HBlock, HExpr, HFunction, HProgram, HStmt, Local, linearHandle, managed, origin, ownsValue, shared, Place, Projection, Type, u64, unit } from "./hir.js";
 import { ManagerKind, managers, MemoryCounter } from "./memory-contract.js";
 import { Span } from "./syntax.js";
 import { verifyOwnership } from "./ownership.js";
@@ -33,6 +35,20 @@ export type Op = { at: Span } & (
   | { kind: "push"; base: Value; value: Value }
   | { kind: "copy"; out: Value; value: Value; domain: Domain }
   | { kind: "drop"; place: Address }
+  | { kind: "lock.acquire"; lock: Value; read: boolean; out: Address }
+  | { kind: "lock.release"; lock: Value; read: boolean }
+  | { kind: "shared.new"; sharedKind: SharedKind; out: Value; initial: Address }
+  | { kind: "shared.drop"; place: Address }
+  | { kind: "atomic"; operation: AtomicMethod; object: Value; args: Value[]; out?: Value }
+  | { kind: "thread.start"; callee: number; args: Value[]; out: Value }
+  | { kind: "thread.join"; handle: Value; result?: Address }
+  | { kind: "thread.yield" }
+  | { kind: "foreign"; binding: ForeignBinding; out?: Value; args: Value[] }
+  | { kind: "json"; method: JsonMethod; args: Value[]; out: Value; domain: Domain }
+  | { kind: "json.stringify"; input: Address; out: Value; domain: Domain }
+  | { kind: "time.now"; out: Value }
+  | { kind: "math"; symbol: string; out: Value; args: Value[] }
+  | { kind: "console"; stream: ConsoleStream; args: Value[] }
   | { kind: "channel.new"; out: Value; capacity: Value; element: Type }
   | { kind: "channel.close"; channel: Value }
   | { kind: "channel.release"; place: Address }
@@ -55,10 +71,12 @@ export interface BasicBlock { id: number; ops: Op[]; term?: Term }
 export interface MFunction {
   id: number; name: string; result: Type; at: Span; params: Value[]; parameters: Local[];
   slots: Slot[]; blocks: BasicBlock[]; exclusive: number[];
-  effects: string[]; async: boolean; exported: boolean; pure: boolean; local: boolean;
+  effects: string[]; async: boolean; thread: boolean; exported: boolean; pure: boolean; local: boolean;
   cancelStart?: number;
 }
-export interface MProgram { structs: HProgram["structs"]; functions: MFunction[]; entry: number; domains: boolean; async: boolean }
+export interface MProgram { structs: HProgram["structs"]; functions: MFunction[]; entry: number; domains: boolean; async: boolean; synchronization: boolean }
+
+interface LockScope { lock: Value; at: Span; read: boolean; binding: Local; address: Address }
 
 class Lower {
   private next = 0;
@@ -66,7 +84,7 @@ class Lower {
   private readonly slots: Slot[] = [];
   private readonly blocks: BasicBlock[] = [];
   private readonly loops: { breakTo: number; continueTo: number; depth: number }[] = [];
-  private readonly scopes: { locals: Local[]; selection?: { manager: Value; at: Span } }[] = [{ locals: [] }];
+  private readonly scopes: { locals: Local[]; selection?: { manager: Value; at: Span }; lock?: LockScope }[] = [{ locals: [] }];
   private ambient: Domain = functionDomain;
   private readonly temporaries: Address[] = [];
   private nextLoan = -1;
@@ -104,9 +122,9 @@ class Lower {
     for (const block of this.blocks) {
       if (!block.term) throw new Error("unterminated Paper MIR block in " + this.source.name);
     }
-    const { id, name, result, at, async, pure, local, exported } = this.source;
+    const { id, name, result, at, async, thread, pure, local, exported } = this.source;
     return { id, name, result, at, params, parameters: this.source.params, slots: this.slots,
-      blocks: this.blocks, exclusive: [], effects: [], async, pure, local, exported, cancelStart };
+      blocks: this.blocks, exclusive: [], effects: [], async, thread, pure, local, exported, cancelStart };
   }
 
   private value(type: Type): Value { return { id: this.next++, type }; }
@@ -158,7 +176,7 @@ class Lower {
   private stash(value: Value, at: Span): Address {
     const temporary = this.slot(value.type, "temporary", at);
     this.store(temporary, value, at);
-    if (managed(value.type) || value.type.kind === "promise") this.temporaries.push(temporary);
+    if (managed(value.type) || linearHandle(value.type)) this.temporaries.push(temporary);
     return temporary;
   }
 
@@ -168,7 +186,7 @@ class Lower {
 
   private cleanup(depth: number): void {
     for (let frame = this.scopes.length - 1; frame >= depth; frame--) {
-      const { locals, selection } = this.scopes[frame];
+      const { locals, selection, lock } = this.scopes[frame];
       for (const local of locals.slice().reverse()) {
         if (local.storage === "owner") {
           this.access(local, local.at, "write");
@@ -177,11 +195,15 @@ class Lower {
         if (local.type.kind === "channel") {
           this.emit({ kind: "channel.release", at: local.at, place: this.locals.get(local.id)! });
         }
+        if (shared(local.type) && local.storage !== "shared-parameter") {
+          this.emit({ kind: "shared.drop", at: local.at, place: this.locals.get(local.id)! });
+        }
         if (local.type.kind === "manager") {
           this.emit({ kind: "domain.close", at: local.at, place: this.locals.get(local.id)! });
         }
       }
       if (selection) this.emit({ kind: "domain.leave", ...selection });
+      if (lock) this.emit({ kind: "lock.release", lock: lock.lock, read: lock.read, at: lock.at });
     }
   }
 
@@ -199,8 +221,12 @@ class Lower {
     if (managed(value.type)) this.emit({ kind: "domain.check", at, expected, value });
   }
 
-  private blockScope(body: HBlock, manager?: Value): void {
-    this.scopes.push({ locals: [], selection: manager && { manager, at: body.at } });
+  private blockScope(body: HBlock, manager?: Value, lock?: LockScope): void {
+    this.scopes.push({ locals: [], selection: manager && { manager, at: body.at }, lock });
+    if (lock) {
+      this.locals.set(lock.binding.id, lock.address);
+      this.life(lock.at, { action: "initialize", local: lock.binding });
+    }
     for (const child of body.body) {
       if (this.current.term) break;
       this.stmt(child);
@@ -278,6 +304,13 @@ class Lower {
       case "block":
         this.blockScope(stmt);
         break;
+      case "lock": {
+        const lock = this.expr(stmt.lock);
+        const address = this.value(stmt.binding.type);
+        this.emit({ kind: "lock.acquire", at, lock, read: stmt.read, out: address });
+        this.blockScope(stmt.body, undefined, { lock, address, at, read: stmt.read, binding: stmt.binding });
+        break;
+      }
       case "memory": {
         const manager = this.loadLocal(stmt.manager, at);
         const previous = this.ambient;
@@ -314,7 +347,7 @@ class Lower {
         this.checkDomain(rhs, destination, at);
         this.keep(protect, at);
         this.access(root, at, "write");
-        if (managed(to.type) || to.type.kind === "promise") this.emit({ kind: "drop", at, place: to });
+        if (managed(to.type) || linearHandle(to.type)) this.emit({ kind: "drop", at, place: to });
         this.store(to, old ? this.binary(to.type, stmt.op.slice(0, -1), old, rhs, at) : rhs, at);
         if (stmt.target.kind === "local") this.life(at, { action: "initialize", local: stmt.target.local });
         this.flush(at);
@@ -386,6 +419,35 @@ class Lower {
   private expr(node: HExpr, destination = this.ambient): Value {
     const { at, type } = node;
     switch (node.kind) {
+      case "shared": {
+        if (!shared(type)) throw new Error("expected synchronization handle");
+        const initial = this.save(this.expr(node.value), "synchronized initial value", at);
+        const out = this.value(type);
+        this.emit({ kind: "shared.new", sharedKind: type.kind, out, initial, at });
+        return out;
+      }
+      case "atomic": {
+        const object = this.expr(node.object);
+        const args = node.args.map(arg => this.expr(arg));
+        const out = type.kind === "void" ? undefined : this.value(type);
+        this.emit({ kind: "atomic", operation: node.operation, object, args, out, at });
+        return out ?? { id: -1, type: unit };
+      }
+      case "spawn": {
+        const args = node.args.map(arg => this.expr(arg));
+        const out = this.value(type);
+        this.emit({ kind: "thread.start", args, out, callee: node.callee, at });
+        return out;
+      }
+      case "join": {
+        const handle = this.expr(node.thread);
+        const result = type.kind === "void" ? undefined : this.slot(type, "thread result", at);
+        this.emit({ kind: "thread.join", handle, result, at });
+        return result ? this.load(result, at) : { id: -1, type: unit };
+      }
+      case "threadYield":
+        this.emit({ kind: "thread.yield", at });
+        return { id: -1, type: unit };
       case "channel": {
         if (type.kind !== "channel") throw new Error("expected channel");
         const capacity = this.expr(node.capacity);
@@ -522,6 +584,39 @@ class Lower {
         }
         return base;
       }
+      case "time": return this.time(node);
+      case "math": case "foreign": {
+        const args = node.args.map(arg => this.expr(arg));
+        if (node.kind === "math") {
+          const out = this.value(type);
+          this.emit({ kind: "math", symbol: node.symbol, args, at, out });
+          return out;
+        }
+        const out = type.kind === "void" ? undefined : this.value(type);
+        this.emit({ kind: "foreign", binding: node.binding, args, at, out });
+        return out ?? { id: -1, type: unit };
+      }
+      case "json": case "console": {
+        const loans: (number | undefined)[] = [];
+        const args = node.args.map(arg => {
+          const value = this.borrowed(arg);
+          loans.push(this.begin(origin(arg), arg.at, "read"));
+          return value;
+        });
+        for (const loan of loans) this.keep(loan, at);
+        if (node.kind === "json") {
+          const out = this.value(type);
+          if (node.method === "stringify") {
+            const input = this.save(args[0], "JSON input", at);
+            this.emit({ kind: "json.stringify", input, out, at, domain: this.ambient });
+          } else {
+            this.emit({ kind: "json", method: node.method, out, args, at, domain: this.ambient });
+          }
+          return out;
+        }
+        this.emit({ kind: "console", stream: node.stream, args, at });
+        return { id: -1, type: unit };
+      }
       case "call": {
         const loans: (number | undefined)[] = [];
         const args = node.args.map(arg => {
@@ -540,6 +635,38 @@ class Lower {
         return out ?? { id: -1, type: unit };
       }
       case "borrow": throw new Error("borrow argument must be lowered as part of a call");
+    }
+  }
+
+  private time(node: Extract<HExpr, { kind: "time" }>): Value {
+    const { at, type, operation } = node;
+    const args = node.args.map(arg => this.expr(arg));
+    switch (operation.kind) {
+      case "now": {
+        const out = this.value(type);
+        this.emit({ kind: "time.now", out, at });
+        return out;
+      }
+      case "elapsed": case "between": {
+        let end = args[1];
+        if (operation.kind === "elapsed") {
+          end = this.value(args[0].type);
+          this.emit({ kind: "time.now", out: end, at });
+        }
+        return this.binary(type, "-", end, args[0], at);
+      }
+      case "nanoseconds": return { ...args[0], type };
+      case "from": {
+        if (operation.nanosecondsPerUnit === 1) return { ...args[0], type };
+        const scale = this.constant(u64, String(operation.nanosecondsPerUnit), at);
+        return this.binary(type, "*", args[0], scale, at);
+      }
+      case "to": {
+        const out = this.value(type);
+        this.emit({ kind: "cast", out, at, value: { ...args[0], type: u64 } });
+        const scale = this.constant(type, operation.nanosecondsPerUnit, at);
+        return this.binary(type, "/", out, scale, at);
+      }
     }
   }
 
@@ -572,7 +699,10 @@ class Lower {
 }
 
 export function lower(program: HProgram): MProgram {
-  const lowered = { structs: program.structs, functions: program.functions.map(fn => new Lower(fn).run()),
+  const functions = program.functions.map(fn => new Lower(fn).run());
+  const synchronization = functions.some(fn => fn.thread || fn.blocks.some(block => block.ops.some(op =>
+    op.kind.startsWith("lock.") || op.kind.startsWith("shared.") || op.kind.startsWith("thread.") || op.kind === "atomic")));
+  const lowered = { structs: program.structs, functions, synchronization,
     entry: program.entry, domains: program.domains, async: program.functions.some(fn => fn.async) };
   verifyOwnership(lowered);
   inferEffects(lowered);

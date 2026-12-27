@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define PAPER_MEMORY_ABI 1u
 
@@ -41,6 +42,7 @@ typedef struct {
 
 PaperSequence *paper_sequence_new(PaperDomain *domain, uint64_t capacity, uint64_t stride, const char *at);
 uint64_t paper_sequence_push(PaperSequence *sequence, uint64_t stride, const char *at);
+void paper_sequence_write(PaperSequence *sequence, FILE *stream, const char *at);
 void paper_sequence_print(PaperSequence *sequence, const char *at);
 
 #endif

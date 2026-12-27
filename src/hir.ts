@@ -1,7 +1,9 @@
+import { atomicMethods, AtomicMethod, SharedKind, sharedKinds } from "./synchronization.js";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, extname, resolve } from "node:path";
 import { managerKind, ManagerKind, managers, memoryCounters, MemoryCounter } from "./memory-contract.js";
-import { Block, Decl, Expr, Func, PaperError, parse, Span, Stmt, Struct, TypeSyntax } from "./syntax.js";
+import { consoleStreams, ConsoleStream, jsonKinds, jsonMethods, JsonMethod, mathConstants, mathFunctions, standardModules, timeFunctions, TimeOperation, TimeValue } from "./stdlib.js";
+import { Block, Decl, Expr, Extern, Func, PaperError, parse, Span, Stmt, Struct, TypeSyntax } from "./syntax.js";
 
 export type Int = { kind: "int"; name: string; bits: number; signed: boolean };
 export type Float = { kind: "float"; bits: 32 | 64 };
@@ -11,9 +13,18 @@ export type Sequence = { kind: "dynamic"; element: Type } | { kind: "string" };
 export type Managed = Extract<RecordKind, { kind: "class" }> | Sequence;
 export type ManagerType = { kind: "manager"; manager: ManagerKind };
 export type StaticDomain = number | "ambient" | "borrowed";
-export type Type = Numeric | { kind: "bool" | "void" }
+export type Type = Numeric | { kind: "bool" | "void" | "instant" | "duration" }
   | { kind: "array"; element: Type; length: number }
-  | RecordKind | Sequence | ManagerType | AsyncHandle;
+  | RecordKind | Sequence | ManagerType | AsyncHandle | SharedHandle | ThreadHandle;
+export type SharedHandle = { kind: SharedKind; element: Type };
+export type ThreadHandle = { kind: "thread"; element: Type };
+export function shared(t: Type): t is SharedHandle {
+  return t.kind === "mutex" || t.kind === "rwlock" || t.kind === "atomic";
+}
+export function linearHandle(t: Type): boolean { return t.kind === "promise" || t.kind === "thread"; }
+export function handle(t: Type): t is AsyncHandle | SharedHandle | ThreadHandle {
+  return asyncHandle(t) || shared(t) || t.kind === "thread";
+}
 export type AsyncHandle = { kind: "promise" | "channel"; element: Type };
 export function asyncHandle(t: Type): t is AsyncHandle { return t.kind === "promise" || t.kind === "channel"; }
 
@@ -21,12 +32,14 @@ export const bool: Type = { kind: "bool" };
 export const unit: Type = { kind: "void" };
 export const i32: Int = { kind: "int", name: "i32", bits: 32, signed: true };
 const i64: Int = { kind: "int", name: "i64", bits: 64, signed: true };
+export const u64: Int = { kind: "int", name: "u64", bits: 64, signed: false };
 export const u8: Int = { kind: "int", name: "u8", bits: 8, signed: false };
 export const usize: Int = { kind: "int", name: "usize", bits: 64, signed: false };
 const textType: Type = { kind: "string" };
 const f64: Float = { kind: "float", bits: 64 };
+const timeTypes: Record<TimeValue, Type> = { instant: { kind: "instant" }, duration: { kind: "duration" }, u64, f64 };
 const builtTypes = new Map<string, Type>([
-  ["bool", bool], ["void", unit], ["i32", i32], ["i64", i64], ["u8", u8], ["f64", f64],
+  ["bool", bool], ["void", unit], ["i32", i32], ["i64", i64], ["u8", u8], ["u64", u64], ["f64", f64],
   ["f32", { kind: "float", bits: 32 }],
   ["usize", usize], ["string", textType],
   ["isize", { kind: "int", name: "isize", bits: 64, signed: true }],
@@ -43,25 +56,30 @@ export function sameType(a: Type, b: Type): boolean {
   if (a.kind === "float" && b.kind === "float") return a.bits === b.bits;
   if (a.kind === "struct" && b.kind === "struct") return a.id === b.id;
   if (a.kind === "class" && b.kind === "class") return a.id === b.id;
-  if (asyncHandle(a) && asyncHandle(b)) return a.kind === b.kind && sameType(a.element, b.element);
+  if (handle(a) && handle(b)) return a.kind === b.kind && sameType(a.element, b.element);
   if (a.kind === "dynamic" && b.kind === "dynamic") return sameType(a.element, b.element);
   if (a.kind === "array" && b.kind === "array") return a.length === b.length && sameType(a.element, b.element);
-  return a.kind === b.kind && (a.kind === "bool" || a.kind === "void" || a.kind === "string");
+  return a.kind === b.kind && (a.kind === "bool" || a.kind === "void" || a.kind === "string" || temporal(a));
 }
 
 export function typeName(t: Type): string {
   switch (t.kind) {
     case "struct": case "class": case "int": return t.name;
     case "float": return "f" + t.bits;
+    case "instant": return "Instant";
+    case "duration": return "Duration";
     case "array": return typeName(t.element) + "[" + t.length + "]";
     case "dynamic": return typeName(t.element) + "[]";
     case "manager": return t.manager;
+    case "mutex": case "rwlock": case "atomic": case "thread":
+      return ({ mutex: "Mutex", rwlock: "RwLock", atomic: "Atomic", thread: "Thread" })[t.kind] + "<" + typeName(t.element) + ">";
     case "promise": return "Promise<" + typeName(t.element) + ">";
     case "channel": return "Channel<" + typeName(t.element) + ">";
     default: return t.kind;
   }
 }
 
+export function temporal(t: Type): boolean { return t.kind === "instant" || t.kind === "duration"; }
 export function numeric(t: Type): t is Numeric { return t.kind === "int" || t.kind === "float"; }
 export function managed(t: Type): t is Managed { return t.kind === "class" || t.kind === "dynamic" || t.kind === "string"; }
 
@@ -72,11 +90,13 @@ export function intRange(t: Int): [bigint, bigint] {
 
 export interface Local {
   id: number; name: string; type: Type; mutable: boolean; at: Span;
-  storage: "value" | "owner" | "parameter" | "alias"; root: number;
+  storage: "value" | "owner" | "parameter" | "alias" | "shared-parameter"; root: number;
+  readGuard?: boolean;
   domain?: StaticDomain;
 }
 export interface RecordType {
   type: RecordKind;
+  native?: "jsonValue" | "jsonResult";
   fields: { name: string; type: Type; at: Span }[];
   drop?: number;
   at: Span;
@@ -90,6 +110,7 @@ export interface HFunction {
   body: HBlock;
   falls: boolean;
   async: boolean;
+  thread: boolean;
   pure: boolean;
   local: boolean;
   exported: boolean;
@@ -103,6 +124,7 @@ export type HStmt = HBlock | ({ at: Span; falls: boolean } & (
   | { kind: "if"; test: HExpr; yes: HBlock; no?: HBlock }
   | { kind: "loop"; init?: HStmt; test?: HExpr; step?: HStmt; body: HBlock }
   | { kind: "memory"; manager: Local; body: HBlock }
+  | { kind: "lock"; lock: HExpr; read: boolean; binding: Local; body: HBlock }
   | { kind: "return"; value?: HExpr }
   | { kind: "break" | "continue" }
   | { kind: "assign"; target: Place; op: string; value: HExpr }
@@ -113,6 +135,10 @@ export type Place = { type: Type; at: Span } & (
   | { kind: "local"; local: Local }
   | { kind: "projection"; base: Place; projection: Projection }
 );
+export interface ForeignBinding {
+  id: number; library: string; symbol: string; params: Type[]; result: Type;
+}
+
 export type HExpr = { type: Type; at: Span; domain?: StaticDomain } & (
   | { kind: "literal"; value: string | number | boolean }
   | { kind: "zero" }
@@ -121,6 +147,16 @@ export type HExpr = { type: Type; at: Span; domain?: StaticDomain } & (
   | { kind: "binary"; op: string; left: HExpr; right: HExpr }
   | { kind: "cast"; value: HExpr }
   | { kind: "call"; callee: number | "print" | "writeByte"; args: HExpr[]; async?: boolean }
+  | { kind: "shared"; value: HExpr }
+  | { kind: "atomic"; operation: AtomicMethod; object: HExpr; args: HExpr[] }
+  | { kind: "spawn"; callee: number; args: HExpr[] }
+  | { kind: "join"; thread: HExpr }
+  | { kind: "threadYield" }
+  | { kind: "foreign"; binding: ForeignBinding; args: HExpr[] }
+  | { kind: "json"; method: JsonMethod | "stringify"; args: HExpr[] }
+  | { kind: "time"; operation: TimeOperation; args: HExpr[] }
+  | { kind: "math"; symbol: string; args: HExpr[] }
+  | { kind: "console"; stream: ConsoleStream; args: HExpr[] }
   | { kind: "channel"; capacity: HExpr }
   | { kind: "close"; channel: HExpr }
   | { kind: "cancel"; task: HExpr }
@@ -144,11 +180,13 @@ export function origin(node: HExpr | Place): Local | undefined {
 }
 
 export function ownsValue(node: HExpr): boolean {
-  return (managed(node.type) || node.type.kind === "promise") && node.kind !== "local" && node.kind !== "projection" && node.kind !== "borrow";
+  return (managed(node.type) || linearHandle(node.type)) && node.kind !== "local" && node.kind !== "projection" && node.kind !== "borrow";
 }
 
 interface Module { file: string; decls: Decl[]; names: Map<string, Symbol> }
-type Symbol = RecordSymbol | FunctionSymbol;
+type Symbol = RecordSymbol | FunctionSymbol | ForeignSymbol | StandardSymbol;
+interface StandardSymbol { kind: "standard"; name: string }
+interface ForeignSymbol { kind: "extern"; module: Module; syntax: Extern; binding: ForeignBinding }
 interface Layout { size: number; alignment: number }
 interface RecordSymbol {
   kind: "struct"; module: Module; syntax: Struct; record: RecordType; state: State; layout?: Layout;
@@ -158,7 +196,7 @@ interface FunctionSymbol {
   state: State; checked?: HFunction;
 }
 type State = "new" | "active" | "done";
-const intrinsics = new Set(["zero", "print", "writeByte", "Channel", "Promise", "cancel", "yieldNow", ...Object.keys(memoryCounters)]);
+const intrinsics = new Set(["zero", "print", "writeByte", "Channel", "Promise", "cancel", "yieldNow", "Thread", "spawn", "join", "yieldThread", ...Object.keys(sharedKinds), ...Object.keys(memoryCounters)]);
 const maxValueBytes = 1024 * 1024;
 
 function fail(at: Span, message: string): never { throw new PaperError(at, message); }
@@ -172,6 +210,8 @@ function auto(syntax: TypeSyntax | undefined): boolean {
 class Checker {
   readonly records: RecordSymbol[] = [];
   readonly functions: FunctionSymbol[] = [];
+  private jsonRecords?: { value: RecordKind; result: RecordKind };
+  private readonly externs: ForeignSymbol[] = [];
   private readonly modules = new Map<string, Module>();
   domains = false;
 
@@ -179,6 +219,7 @@ class Checker {
     const entryModule = this.load(file);
     for (const symbol of this.records) this.record(symbol);
     for (const symbol of this.functions) this.signature(symbol);
+    for (const symbol of this.externs) this.foreignSignature(symbol);
     for (const symbol of this.functions) this.functionBody(symbol);
     const entry = entryModule.names.get("main");
     const start = { file: entryModule.file, line: 1, column: 1 };
@@ -215,6 +256,11 @@ class Checker {
             params: [{ name: "this", at: decl.drop.at, type: { name: decl.name, at: decl.at } }] };
           this.functions.push({ kind: "function", syntax, module, id: record.drop, params: [], state: "new" });
         }
+      } else if (decl.kind === "extern") {
+        const binding = { id: this.externs.length, library: decl.library, symbol: decl.symbol, params: [], result: unit };
+        const symbol: ForeignSymbol = { kind: "extern", module, syntax: decl, binding };
+        this.bind(module, decl.name, symbol, decl.at);
+        this.externs.push(symbol);
       } else if (decl.kind === "function") {
         const symbol: FunctionSymbol = { kind: "function", syntax: decl, module, id: this.functions.length,
           params: [], state: "new" };
@@ -224,13 +270,22 @@ class Checker {
     }
     for (const decl of module.decls) {
       if (decl.kind !== "import") continue;
+      if (Object.hasOwn(standardModules, decl.path)) {
+        const exports = standardModules[decl.path];
+        for (const { name, alias } of decl.names) {
+          if (!exports.includes(name)) fail(decl.at, "'" + name + "' is not exported by " + decl.path);
+          this.bind(module, alias, { kind: "standard", name }, decl.at);
+        }
+        continue;
+      }
+      if (decl.path.startsWith("std:")) fail(decl.at, "unknown standard module '" + decl.path + "'");
       if (!decl.path.startsWith("./") && !decl.path.startsWith("../")) fail(decl.at, "expected a relative Paper module path");
       const suffix = extname(decl.path);
       if (suffix && suffix !== ".paper") fail(decl.at, "expected a .paper module path");
       const dependency = this.load(resolve(dirname(path), suffix ? decl.path : decl.path + ".paper"), decl.at);
       for (const { name, alias } of decl.names) {
         const symbol = dependency.names.get(name);
-        if (!symbol || symbol.module !== dependency || !symbol.syntax.exported) {
+        if (!symbol || symbol.kind === "standard" || symbol.module !== dependency || !symbol.syntax.exported) {
           fail(decl.at, "'" + name + "' is not exported by " + decl.path);
         }
         this.bind(module, alias, symbol, decl.at);
@@ -247,7 +302,7 @@ class Checker {
   }
 
   private layout(type: Type): Layout {
-    if (managed(type)) return { size: 8, alignment: 8 };
+    if (managed(type) || temporal(type)) return { size: 8, alignment: 8 };
     if (type.kind === "struct") return this.records[type.id].layout!;
     if (type.kind === "array") {
       const element = this.layout(type.element);
@@ -258,7 +313,7 @@ class Checker {
   }
 
   array(element: Type, length: number, at: Span): Type {
-    if (managed(element) || asyncHandle(element)) fail(at, "fixed arrays require copyable elements; use a dynamic array T[] for owners");
+    if (managed(element) || handle(element)) fail(at, "fixed arrays require copyable elements; use a dynamic array T[] for owners");
     if (Math.max(1, this.layout(element).size) * length > maxValueBytes) {
       fail(at, "fixed array exceeds the 1 MiB value limit");
     }
@@ -267,9 +322,13 @@ class Checker {
 
   type(module: Module, syntax: TypeSyntax, allowVoid = false, allowHandle = false): Type {
     if ("generic" in syntax) {
-      if (!allowHandle) fail(syntax.at, "task and channel handles are only valid as local bindings or channel parameters");
-      const element = this.type(module, syntax.argument, syntax.generic === "Promise");
-      return { kind: syntax.generic === "Promise" ? "promise" : "channel", element };
+      if (!allowHandle) fail(syntax.at, "task and synchronization handles are only valid as local bindings or permitted parameters");
+      const element = this.type(module, syntax.argument, syntax.generic === "Promise" || syntax.generic === "Thread");
+      if (syntax.generic === "Promise" || syntax.generic === "Channel" || syntax.generic === "Thread") {
+        const kind = { Promise: "promise", Channel: "channel", Thread: "thread" } as const;
+        return { kind: kind[syntax.generic], element };
+      }
+      return this.sharedType(sharedKinds[syntax.generic], element, syntax.at);
     }
     if ("element" in syntax) {
       if (syntax.length === undefined) return { kind: "dynamic", element: this.type(module, syntax.element) };
@@ -285,9 +344,57 @@ class Checker {
       return builtin;
     }
     const symbol = module.names.get(syntax.name);
+    if (symbol?.kind === "standard") {
+      if (symbol.name === "Instant") return timeTypes.instant;
+      if (symbol.name === "Duration") return timeTypes.duration;
+      if (symbol.name === "JsonValue" || symbol.name === "JsonParseResult") {
+        const types = this.jsonTypes(module, syntax.at);
+        return symbol.name === "JsonValue" ? types.value : types.result;
+      }
+    }
     if (symbol?.kind !== "struct") fail(syntax.at, "unknown or unsupported type '" + syntax.name + "'");
     this.record(symbol);
     return symbol.record.type;
+  }
+
+  jsonTypes(module: Module, at: Span): { value: RecordKind; result: RecordKind } {
+    if (this.jsonRecords) return this.jsonRecords;
+    this.domains = true;
+    const value = this.nativeJsonRecord(module, at, "JsonValue", "jsonValue", [["$text", textType]], 8);
+    const result = this.nativeJsonRecord(module, at, "JsonParseResult", "jsonResult",
+      [["value", value], ["message", textType], ["offset", usize], ["line", usize], ["column", usize], ["ok", bool]], 48);
+    return this.jsonRecords = { value, result };
+  }
+
+  private nativeJsonRecord(module: Module, at: Span, name: string, native: RecordType["native"],
+                           fields: [string, Type][], size: number): RecordKind {
+    const type: RecordKind = { kind: "class", id: this.records.length, name };
+    const record = { type, native, at, fields: fields.map(([name, type]) => ({ name, type, at })) };
+    const syntax: Struct = { kind: "class", name, exported: false, fields: [], at };
+    this.records.push({ kind: "struct", module, syntax, record, state: "done", layout: { size, alignment: 8 } });
+    return type;
+  }
+
+  jsonSerializable(type: Type, seen = new Set<number>()): boolean {
+    switch (type.kind) {
+      case "bool": case "int": case "float": case "string": return true;
+      case "array": case "dynamic": return this.jsonSerializable(type.element, seen);
+      // Struct fields can only contain fixed-layout values. Validate time types and nested structs.
+      case "struct":
+        if (seen.has(type.id)) return true;
+        seen.add(type.id);
+        return this.records[type.id].record.fields.every(field => this.jsonSerializable(field.type, seen));
+      case "class": return this.records[type.id].record.native === "jsonValue";
+      default: return false;
+    }
+  }
+
+  containsInstant(type: Type, seen = new Set<number>()): boolean {
+    if (type.kind === "instant") return true;
+    if (type.kind === "array") return this.containsInstant(type.element, seen);
+    if (type.kind !== "struct" || seen.has(type.id)) return false;
+    seen.add(type.id);
+    return this.records[type.id].record.fields.some(field => this.containsInstant(field.type, seen));
   }
 
   private record(symbol: RecordSymbol): void {
@@ -317,18 +424,50 @@ class Checker {
     symbol.state = "done";
   }
 
+  sharedType(kind: SharedKind, element: Type, at: Span): SharedHandle {
+    if (managed(element)) fail(at, "synchronization requires a copyable payload");
+    if (kind === "atomic" && element.kind !== "int" && element.kind !== "bool") {
+      fail(at, "Atomic requires an integer or bool");
+    }
+    return { kind, element };
+  }
+
+  private foreignSignature({ binding, module, syntax }: ForeignSymbol): void {
+    if (!binding.library || binding.library.includes("\0") || !/\.(?:so(?:\.[^/\\]+)?|dll)$/i.test(binding.library)) {
+      fail(syntax.at, "expected a .so or .dll shared library path");
+    }
+    if (!binding.symbol || binding.symbol.includes("\0")) fail(syntax.at, "invalid native symbol");
+    const names = new Set<string>();
+    binding.params = syntax.params.map(param => {
+      if (names.has(param.name)) fail(param.at, "duplicate foreign parameter '" + param.name + "'");
+      names.add(param.name);
+      const type = this.type(module, param.type);
+      if (!numeric(type) && type.kind !== "bool") fail(param.at, "foreign parameters require C ABI scalars");
+      return type;
+    });
+    binding.result = this.type(module, syntax.result, true);
+    if (!numeric(binding.result) && binding.result.kind !== "bool" && binding.result.kind !== "void") {
+      fail(syntax.result.at, "foreign results require a C ABI scalar or void");
+    }
+  }
+
   private signature(symbol: FunctionSymbol): void {
+    if (symbol.syntax.thread && symbol.syntax.async) fail(symbol.syntax.at, "thread functions must be synchronous");
     const names = new Set<string>();
     symbol.params = symbol.syntax.params.map((param, id) => {
       if (names.has(param.name) || intrinsics.has(param.name)) fail(param.at, "duplicate or reserved parameter '" + param.name + "'");
       names.add(param.name);
-      const type = this.type(symbol.module, param.type, false, !!symbol.syntax.async);
-      if (type.kind === "promise") fail(param.at, "tasks cannot be passed as arguments");
+      const type = this.type(symbol.module, param.type, false, true);
+      if (linearHandle(type)) fail(param.at, "task and thread handles cannot be passed as arguments");
+      if (type.kind === "channel" && !symbol.syntax.async) fail(param.at, "channel parameters require an async function");
+      if (shared(type) && param.moved) fail(param.at, "synchronization parameters share their handle");
+      if (symbol.syntax.thread && managed(type)) fail(param.at, "thread parameters require copyable data or synchronization handles");
       if (type.kind === "channel" && param.moved) fail(param.at, "channel parameters retain their own endpoint reference");
       if (symbol.syntax.async && managed(type) && !param.moved) {
         fail(param.at, "async functions cannot capture borrowed parameters; use a move parameter");
       }
-      const storage = managed(type) ? (param.moved ? "owner" : "parameter") : "value";
+      const storage = managed(type) ? (param.moved ? "owner" : "parameter")
+        : (shared(type) && !symbol.syntax.async ? "shared-parameter" : "value");
       const domain = managed(type) ? (param.moved ? "ambient" : "borrowed") : undefined;
       return { at: param.at, root: id, id, name: param.name, type, storage, domain, mutable: false };
     });
@@ -391,6 +530,8 @@ class BodyChecker {
   private nextLocal: number;
   private result?: Type;
   private loop = 0;
+  private unsafe = 0;
+  private locks = 0;
   private ambient: StaticDomain = "ambient";
 
   constructor(private readonly checker: Checker, private readonly symbol: FunctionSymbol) {
@@ -402,9 +543,10 @@ class BodyChecker {
     this.scope.push(new Map(this.symbol.params.map(param => [param.name, param])));
     const body = this.block(this.symbol.syntax.body, false);
     const result = this.result ?? unit;
+    if (this.symbol.syntax.thread && managed(result)) fail(body.at, "thread results require copyable data");
     if (result.kind !== "void" && body.falls) fail(body.at, "function can reach its end without returning " + typeName(result));
     return { id: this.symbol.id, name: this.symbol.syntax.name, at: this.symbol.syntax.at,
-      params: this.symbol.params, result, body, falls: body.falls, async: !!this.symbol.syntax.async,
+      params: this.symbol.params, result, body, falls: body.falls, async: !!this.symbol.syntax.async, thread: !!this.symbol.syntax.thread,
       pure: !!this.symbol.syntax.pure, local: !!this.symbol.syntax.local, exported: this.symbol.syntax.exported,
       effects: [], exclusive: [] };
   }
@@ -438,20 +580,33 @@ class BodyChecker {
     const { at } = node;
     switch (node.kind) {
       case "block": return this.block(node);
+      case "unsafe": {
+        this.unsafe++;
+        const body = this.block(node.body);
+        this.unsafe--;
+        return body;
+      }
       case "local": {
         const scope = this.scope[this.scope.length - 1];
         if (scope.has(node.name) || intrinsics.has(node.name)) fail(at, "duplicate or reserved local '" + node.name + "'");
-        const annotation = auto(node.annotation) ? undefined : this.checker.type(this.symbol.module, node.annotation!, false, !!this.symbol.syntax.async);
+        const annotation = auto(node.annotation) ? undefined : this.checker.type(this.symbol.module, node.annotation!, false, true);
         const manager = node.init?.kind === "new" && managerKind(node.init.name);
         if (manager && (node.mutable || annotation)) fail(at, "declare a memory manager with an inferred const initializer");
         let init: HExpr | undefined;
         if (manager && node.init?.kind === "new") {
           init = this.manager(node.init, manager);
         } else if (node.init?.kind === "new" && node.init.argument) {
-          this.requireAsync(at, "channel construction");
           const element = this.checker.type(this.symbol.module, node.init.argument);
-          if (node.init.args.length !== 1) fail(at, "Channel expects one positive capacity");
-          init = { kind: "channel", at, type: { kind: "channel", element }, capacity: this.expr(node.init.args[0], usize) };
+          if (node.init.name === "Channel") {
+            this.requireAsync(at, "channel construction");
+            if (node.init.args.length !== 1) fail(at, "Channel expects one positive capacity");
+            init = { kind: "channel", at, type: { kind: "channel", element }, capacity: this.expr(node.init.args[0], usize) };
+          } else {
+            if (node.init.args.length !== 1) fail(at, node.init.name + " expects one initial value");
+            const kind = sharedKinds[node.init.name as keyof typeof sharedKinds];
+            const type = this.checker.sharedType(kind, element, at);
+            init = { kind: "shared", at, type, value: this.expr(node.init.args[0], element) };
+          }
           if (annotation) expect(init.type, annotation, at);
         } else if (node.init) {
           init = this.expr(node.init, annotation, this.ambient, true);
@@ -462,10 +617,13 @@ class BodyChecker {
         if (type.kind === "channel" && (node.mutable || init?.kind !== "channel")) {
           fail(at, "declare a channel with a const and a new Channel<T>(capacity) initializer");
         }
-        if (type.kind === "promise" && init) this.requireOwner(init, "task binding");
+        if (shared(type) && (node.mutable || init?.kind !== "shared")) {
+          fail(at, "declare synchronization handles with a const and a constructor initializer");
+        }
+        if (linearHandle(type) && init) this.requireOwner(init, "handle binding");
         const id = this.nextLocal++;
         const local: Local = { id, root: id, name: node.name, mutable: node.mutable,
-          type, at, storage: managed(type) || type.kind === "promise" ? "owner" : "value" };
+          type, at, storage: managed(type) || linearHandle(type) ? "owner" : "value" };
         if (managed(type)) local.domain = this.ambient;
         if (init && managed(type) && !ownsValue(init)) {
           const base = origin(init);
@@ -484,6 +642,21 @@ class BodyChecker {
         const yes = this.body(node.yes);
         const no = node.no && this.body(node.no);
         return { kind: "if", at, test, yes, no, falls: yes.falls || !no || no.falls };
+      }
+      case "lock": {
+        const lock = this.expr(node.lock);
+        if (lock.type.kind !== "mutex" && lock.type.kind !== "rwlock") fail(at, "lock requires a Mutex or RwLock");
+        if (node.read && lock.type.kind !== "rwlock") fail(at, "a read lock requires a RwLock");
+        if (intrinsics.has(node.binding)) fail(at, "reserved lock binding '" + node.binding + "'");
+        const id = this.nextLocal++;
+        const binding: Local = { id, root: id, name: node.binding, at, type: lock.type.element,
+          mutable: !node.read, readGuard: node.read, storage: "value" };
+        this.scope.push(new Map([[binding.name, binding]]));
+        this.locks++;
+        const body = this.block(node.body, false);
+        this.locks--;
+        this.scope.pop();
+        return { kind: "lock", lock, read: node.read, binding, body, at, falls: body.falls };
       }
       case "memory": {
         const manager = this.memoryPlace(node.manager);
@@ -509,7 +682,7 @@ class BodyChecker {
         return { kind: node.kind, at, falls: false };
       case "return": {
         const value = node.value && this.expr(node.value, this.result, "ambient", true);
-        if (value && asyncHandle(value.type)) fail(at, "task and channel handles cannot be returned");
+        if (value && handle(value.type)) fail(at, "task and synchronization handles cannot be returned");
         if (value?.type.kind === "void") fail(at, "use a bare return in a void function");
         if (value && managed(value.type)) {
           this.requireOwner(value, "return");
@@ -523,10 +696,13 @@ class BodyChecker {
       case "expr": return { kind: "expr", at, value: this.expr(node.value, undefined, this.ambient, true), falls: true };
       case "assign": {
         const target = this.place(node.target);
-        if (node.op !== "=" && !numeric(target.type)) fail(at, "compound assignment requires a numeric place");
+        const durationChange = target.type.kind === "duration" && (node.op === "+=" || node.op === "-=");
+        if (node.op !== "=" && !numeric(target.type) && !durationChange) {
+          fail(at, "compound assignment requires a number or duration addition/subtraction");
+        }
         const domain = origin(target)?.domain ?? this.ambient;
         const value = this.expr(node.value, target.type, domain, target.kind === "local" && node.op === "=");
-        if (target.type.kind === "promise") this.requireOwner(value, "task assignment");
+        if (linearHandle(target.type)) this.requireOwner(value, "handle assignment");
         if (managed(target.type)) {
           this.requireOwner(value, "assignment");
           this.requireDomain(value, domain);
@@ -557,6 +733,7 @@ class BodyChecker {
     if (node.kind === "name") {
       const local = this.local(node.text);
       if (!local) fail(node.at, "unknown local '" + node.text + "'");
+      if (local.readGuard) fail(node.at, "cannot write through a read lock");
       if (local.storage === "alias") fail(node.at, "cannot write through or rebind a read-only alias");
       if (rebind && !local.mutable) fail(node.at, "cannot rebind const '" + node.text + "'");
       return { kind: "local", local, at: node.at, type: local.type };
@@ -564,6 +741,9 @@ class BodyChecker {
     if (node.kind === "field" || node.kind === "index") {
       const base = this.place(node.base, false);
       if (base.type.kind === "string") fail(node.at, "string bytes and length are immutable");
+      if (base.type.kind === "class" && this.checker.records[base.type.id].record.native) {
+        fail(node.at, "JSON values and parse results are read-only");
+      }
       return { kind: "projection", base, at: node.at, ...this.projection(node, base.type) };
     }
     return fail(node.at, "assignment requires a local, struct field or array element");
@@ -657,6 +837,7 @@ class BodyChecker {
 
   private awaitValue(node: Expr, at: Span): HExpr {
     this.requireAsync(at, "await");
+    if (this.locks) fail(at, "a lock guard cannot cross await");
     if (node.kind === "call") {
       const channel = this.channelCall(node, true);
       if (channel) return channel;
@@ -682,7 +863,7 @@ class BodyChecker {
       case "string": return { kind: "text", type: textType, text: node.text, at };
       case "await": return this.awaitValue(node.value, at);
       case "new": {
-        if (node.argument) fail(at, "declare a channel with a const initializer");
+        if (node.argument) fail(at, "declare this handle with a const initializer");
         if (managerKind(node.name)) fail(at, "declare a memory manager with an inferred const initializer");
         const symbol = this.symbol.module.names.get(node.name);
         if (symbol?.kind !== "struct" || symbol.record.type.kind !== "class") fail(at, "new requires a class name");
@@ -701,9 +882,10 @@ class BodyChecker {
       case "transfer": {
         const value = this.expr(node.value, hint);
         if (value.type.kind === "void") fail(at, "cannot " + node.op + " void");
-        if (value.type.kind === "channel") fail(at, "channel references are retained through async parameters");
+        if (value.type.kind === "channel" || shared(value.type)) fail(at, "shared handles are retained through parameters");
         if (value.type.kind === "promise" && node.op === "copy") fail(at, "cannot copy a task");
-        if (!managed(value.type) && value.type.kind !== "promise") return value;
+        if (value.type.kind === "thread" && node.op === "copy") fail(at, "cannot copy a thread");
+        if (!managed(value.type) && !linearHandle(value.type)) return value;
         if (node.op === "copy") return { kind: "copy", value, at, type: value.type };
         if (value.kind !== "local" || value.local.storage !== "owner") {
           fail(at, "move requires an owning local; partial moves and moves from borrows are unsupported");
@@ -731,6 +913,16 @@ class BodyChecker {
       }
       case "call": return this.call(node, hint);
       case "field": case "index": {
+        const namespace = this.standardName(node.base);
+        if (node.kind === "field" && namespace) {
+          if (namespace === "Math" && Object.hasOwn(mathConstants, node.name)) {
+            return { kind: "literal", type: f64, value: mathConstants[node.name], at };
+          }
+          if (namespace === "JSON" && Object.hasOwn(jsonKinds, node.name)) {
+            return { kind: "literal", type: i32, value: String(jsonKinds[node.name as keyof typeof jsonKinds]), at };
+          }
+          fail(at, namespace + "." + node.name + " is not a standard constant");
+        }
         const base = this.expr(node.base);
         if (node.kind === "field" && node.name === "length" && (base.type.kind === "dynamic" || base.type.kind === "string")) {
           return { kind: "length", base, at, type: usize };
@@ -794,14 +986,78 @@ class BodyChecker {
       left = this.expr(node.left, operandHint);
       right = this.expr(node.right, left.type);
     }
-    if (!logical && !numeric(left.type) && !(equality && left.type.kind === "bool")) {
+    const timeOperation = (comparison && temporal(left.type)) ||
+      (left.type.kind === "duration" && (op === "+" || op === "-"));
+    if (!logical && !numeric(left.type) && !timeOperation && !(equality && left.type.kind === "bool")) {
       fail(at, "operator '" + op + "' requires numeric operands" + (equality ? " or booleans" : ""));
     }
     return { kind: "binary", type: logical || comparison ? bool : left.type, at, op, left, right };
   }
 
-  private call(node: Extract<Expr, { kind: "call" }>, hint?: Type): HExpr {
+  private standardName(node: Expr): string | undefined {
+    if (node.kind !== "name" || this.local(node.text)) return undefined;
+    const symbol = this.symbol.module.names.get(node.text);
+    return symbol?.kind === "standard" ? symbol.name : undefined;
+  }
+
+  private standardCall(namespace: string, method: string, args: Expr[], at: Span): HExpr {
+    const name = namespace + "." + method;
+    if (namespace === "JSON") {
+      const types = this.checker.jsonTypes(this.symbol.module, at);
+      if (method === "stringify") {
+        if (args.length !== 1) fail(at, name + " expects 1 argument");
+        const value = this.expr(args[0]);
+        if (!this.checker.jsonSerializable(value.type)) fail(value.at, "cannot stringify " + typeName(value.type));
+        return { kind: "json", method, at, args: [value], type: textType };
+      }
+      if (!Object.hasOwn(jsonMethods, method)) fail(at, "unknown standard function " + name);
+      const key = method as JsonMethod;
+      const signature = jsonMethods[key];
+      const mapped = { ...types, string: textType, i32, usize, bool };
+      if (args.length !== signature.params.length) fail(at, name + " expects " + signature.params.length + " arguments");
+      return { kind: "json", method: key, at, type: mapped[signature.result],
+        args: args.map((arg, index) => this.expr(arg, mapped[signature.params[index]])) };
+    }
+    if (namespace === "Math") {
+      if (!Object.hasOwn(mathFunctions, method)) fail(at, "unknown standard function " + name);
+      const fn = mathFunctions[method];
+      if (args.length !== fn.arity) fail(at, name + " expects " + fn.arity + " arguments");
+      return { kind: "math", at, type: f64, symbol: fn.symbol, args: args.map(arg => this.expr(arg, f64)) };
+    }
+    if (namespace === "Time" || namespace === "Duration") {
+      const members = timeFunctions[namespace];
+      if (!Object.hasOwn(members, method)) fail(at, "unknown standard function " + name);
+      const fn = members[method];
+      if (args.length !== fn.params.length) fail(at, name + " expects " + fn.params.length + " arguments");
+      return { kind: "time", at, type: timeTypes[fn.result], operation: fn.operation,
+        args: args.map((arg, index) => this.expr(arg, timeTypes[fn.params[index]])) };
+    }
+    if (namespace !== "console" || !Object.hasOwn(consoleStreams, method)) fail(at, "unknown standard function " + name);
+    const values = args.map(arg => {
+      const value = this.expr(arg);
+      if (!numeric(value.type) && value.type.kind !== "bool" && value.type.kind !== "string") {
+        fail(arg.at, name + " requires scalar or string arguments");
+      }
+      return value;
+    });
+    return { kind: "console", at, type: unit, stream: consoleStreams[method], args: values };
+  }
+
+  private call(node: Extract<Expr, { kind: "call" }>, hint?: Type, spawn = false): HExpr {
     const { at } = node;
+    if (node.callee.kind === "field") {
+      const namespace = this.standardName(node.callee.base);
+      if (namespace && !spawn) return this.standardCall(namespace, node.callee.name, node.args, at);
+      if (Object.hasOwn(atomicMethods, node.callee.name) && !spawn) {
+        const object = this.expr(node.callee.base);
+        if (object.type.kind !== "atomic") fail(at, node.callee.name + " requires an Atomic");
+        const element = object.type.element;
+        const operation = node.callee.name as AtomicMethod;
+        if (node.args.length !== atomicMethods[operation]) fail(at, operation + " expects " + atomicMethods[operation] + " arguments");
+        const type = operation === "store" ? unit : operation === "compareExchange" ? bool : element;
+        return { kind: "atomic", operation, object, at, type, args: node.args.map(arg => this.expr(arg, element)) };
+      }
+    }
     const channel = this.channelCall(node, false);
     if (channel) return channel;
     if (node.callee.kind === "field" && node.callee.name === "push") {
@@ -819,6 +1075,27 @@ class BodyChecker {
     }
     if (node.callee.kind !== "name" || this.local(node.callee.text)) fail(at, "only calls to named functions are supported");
     const name = node.callee.text;
+    if (spawn && !this.symbol.module.names.get(name)) fail(at, "spawn expects a call to a thread function");
+    if (!spawn && name === "spawn") {
+      const child = node.args[0];
+      if (node.args.length !== 1 || child.kind !== "call" || child.callee.kind !== "name") {
+        fail(at, "spawn expects a call to a thread function");
+      }
+      return this.call(child, undefined, true);
+    }
+    if (!spawn && name === "join") {
+      if (node.args.length !== 1) fail(at, "join takes one thread");
+      const value = this.expr(node.args[0]);
+      if (value.type.kind !== "thread") fail(at, "join requires a Thread");
+      const thread = value.kind === "local"
+        ? { kind: "move" as const, local: value.local, at: value.at, type: value.type } : value;
+      this.requireOwner(thread, "join");
+      return { kind: "join", at, type: value.type.element, thread };
+    }
+    if (!spawn && name === "yieldThread") {
+      if (node.args.length) fail(at, "yieldThread takes no arguments");
+      return { kind: "threadYield", type: unit, at };
+    }
     if (name === "cancel") {
       this.requireAsync(at, "cancel");
       if (node.args.length !== 1) fail(at, "cancel takes one task");
@@ -832,7 +1109,8 @@ class BodyChecker {
     if (name === "zero") {
       if (node.args.length) fail(at, "zero() takes no arguments");
       if (!hint || hint.kind === "void") fail(at, "zero() needs a concrete value type");
-      if (managed(hint) || asyncHandle(hint)) fail(at, "use a constructor, string literal or array literal for a managed value");
+      if (managed(hint) || handle(hint)) fail(at, "use a constructor, string literal or array literal for a managed value");
+      if (this.checker.containsInstant(hint)) fail(at, "zero() cannot create an Instant; use Time.now()");
       return { kind: "zero", type: hint, at };
     }
     if (name === "print" || name === "writeByte") {
@@ -844,6 +1122,14 @@ class BodyChecker {
       return { kind: "call", type: unit, at, callee: name, args: [value] };
     }
     const callee = this.symbol.module.names.get(name);
+    if (spawn && (callee?.kind !== "function" || !callee.syntax.thread)) fail(at, "spawn expects a call to a thread function");
+    if (callee?.kind === "extern") {
+      const { binding } = callee;
+      if (!this.unsafe) fail(at, "foreign call to '" + name + "' requires an unsafe block");
+      if (node.args.length !== binding.params.length) fail(at, name + " expects " + binding.params.length + " arguments");
+      return { kind: "foreign", at, type: binding.result, binding,
+        args: node.args.map((arg, index) => this.expr(arg, binding.params[index])) };
+    }
     if (callee?.kind !== "function") fail(at, "unknown function '" + name + "'");
     if (callee.syntax.async) this.requireAsync(at, "async call");
     if (node.args.length !== callee.params.length) fail(at, name + " expects " + callee.params.length + " arguments");
@@ -860,6 +1146,7 @@ class BodyChecker {
       return value;
     });
     const result = this.checker.result(callee, at);
+    if (spawn) return { kind: "spawn", at, type: { kind: "thread", element: result }, callee: callee.id, args };
     const async = !!callee.syntax.async;
     return { kind: "call", at, type: async ? { kind: "promise", element: result } : result, callee: callee.id, args, async };
   }

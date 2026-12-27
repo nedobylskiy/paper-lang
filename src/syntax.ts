@@ -23,16 +23,24 @@ export class PaperError extends Error {
 }
 
 export interface Node { at: Span }
-export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length?: string } | { generic: "Promise" | "Channel"; argument: TypeSyntax });
+const sharedNames = ["Mutex", "RwLock", "Atomic"] as const;
+const genericNames = ["Promise", "Channel", "Thread", ...sharedNames] as const;
+export type GenericName = typeof genericNames[number];
+
+export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length?: string } | { generic: GenericName; argument: TypeSyntax });
 export interface Field extends Node { name: string; type: TypeSyntax; moved?: boolean }
 export interface Struct extends Node {
   kind: "struct" | "class"; name: string; exported: boolean; fields: Field[]; drop?: Block;
 }
 export interface Func extends Node {
-  kind: "function"; name: string; exported: boolean; params: Field[]; result?: TypeSyntax; body: Block; async?: boolean; pure?: boolean; local?: boolean;
+  kind: "function"; name: string; exported: boolean; params: Field[]; result?: TypeSyntax; body: Block; async?: boolean; thread?: boolean; pure?: boolean; local?: boolean;
 }
 export interface Import extends Node { kind: "import"; names: { name: string; alias: string }[]; path: string }
-export type Decl = Struct | Func | Import;
+export interface Extern extends Node {
+  kind: "extern"; name: string; exported: boolean; params: Field[]; result: TypeSyntax;
+  library: string; symbol: string;
+}
+export type Decl = Struct | Func | Import | Extern;
 export interface Block extends Node { kind: "block"; body: Stmt[] }
 
 export type Stmt = Block | (Node & (
@@ -40,6 +48,8 @@ export type Stmt = Block | (Node & (
   | { kind: "if"; test: Expr; yes: Stmt; no?: Stmt }
   | { kind: "while"; test: Expr; body: Stmt }
   | { kind: "memory"; manager: Expr; body: Block }
+  | { kind: "unsafe"; body: Block }
+  | { kind: "lock"; lock: Expr; read: boolean; binding: string; body: Block }
   | { kind: "for"; init?: Stmt; test?: Expr; step?: Stmt; body: Stmt }
   | { kind: "return"; value?: Expr }
   | { kind: "break" | "continue" }
@@ -70,7 +80,7 @@ const precedence = new Map([
 ]);
 
 const reserved = new Set([
-  "struct", "auto", "memory", "unsafe", "pure", "local", "move", "copy", "transient",
+  "struct", "auto", "memory", "unsafe", "pure", "local", "move", "copy", "transient", "lock",
 ]);
 
 interface Token { kind: ts.SyntaxKind; text: string; value: string; at: Span }
@@ -99,7 +109,10 @@ class Parser {
   }
 
   private scan(): Token {
-    const kind = this.scanner.scan();
+    return this.scannerToken(this.scanner.scan());
+  }
+
+  private scannerToken(kind: ts.SyntaxKind): Token {
     return { kind, text: this.scanner.getTokenText(), value: this.scanner.getTokenValue(),
       at: this.position(this.scanner.getTokenStart()) };
   }
@@ -134,6 +147,11 @@ class Parser {
     return this.take();
   }
 
+  private string(message: string): string {
+    if (this.token.kind !== ts.SyntaxKind.StringLiteral) this.error(message);
+    return this.take().value;
+  }
+
   private list<T>(end: string, item: () => T): T[] {
     const values: T[] = [];
     while (!this.is(end)) {
@@ -155,15 +173,28 @@ class Parser {
           return { name, alias: this.accept("as") ? this.name().text : name };
         });
         this.expect("from");
-        if (this.token.kind as ts.SyntaxKind !== ts.SyntaxKind.StringLiteral) this.error("expected a module path string");
-        const path = this.take().value;
+        const path = this.string("expected a module path string");
         this.expect(";");
         decls.push({ kind: "import", at, names, path });
         continue;
       }
       const exported = this.accept("export");
+      if (this.accept("extern")) {
+        this.expect("function");
+        const name = this.name().text;
+        this.expect("(");
+        const params = this.list(")", () => this.field());
+        this.expect(":");
+        const result = this.type();
+        this.expect("from");
+        const library = this.string("expected a shared library path string");
+        const symbol = this.accept("as") ? this.string("expected a native symbol string") : name;
+        this.expect(";");
+        decls.push({ kind: "extern", at, name, exported, params, result, library, symbol });
+        continue;
+      }
       const modifiers = new Set<string>();
-      while (["async", "pure", "local"].includes(this.token.text)) {
+      while (["async", "pure", "local", "thread"].includes(this.token.text)) {
         const modifier = this.take();
         if (modifiers.has(modifier.text)) throw new PaperError(modifier.at, "duplicate " + modifier.text + " modifier");
         modifiers.add(modifier.text);
@@ -177,7 +208,7 @@ class Parser {
         });
         const result = this.accept(":") ? this.type() : undefined;
         decls.push({ kind: "function", at, name, exported, params, result, body: this.block(),
-          async: modifiers.has("async"), pure: modifiers.has("pure"), local: modifiers.has("local") });
+          async: modifiers.has("async"), thread: modifiers.has("thread"), pure: modifiers.has("pure"), local: modifiers.has("local") });
       } else if (modifiers.size) {
         this.error("expected function after modifiers");
       } else if (this.is("struct") || this.is("class")) {
@@ -217,9 +248,9 @@ class Parser {
   private type(): TypeSyntax {
     const name = this.is("void") || this.is("auto") || this.is("string") ? this.take() : this.name();
     let type: TypeSyntax = { name: name.text, at: name.at };
-    if (name.text === "Promise" || name.text === "Channel") {
+    if (genericNames.includes(name.text as GenericName)) {
       this.expect("<");
-      type = { generic: name.text, argument: this.type(), at: name.at };
+      type = { generic: name.text as GenericName, argument: this.type(), at: name.at };
       this.expect(">");
     }
     while (this.accept("[")) {
@@ -246,6 +277,16 @@ class Parser {
   private statement(): Stmt {
     const at = this.token.at;
     if (this.is("{")) return this.block();
+    if (this.accept("lock")) {
+      const read = this.accept("read");
+      this.expect("(");
+      const lock = this.expr();
+      this.expect(")");
+      this.expect("as");
+      const binding = this.name().text;
+      return { kind: "lock", at, lock, read, binding, body: this.block() };
+    }
+    if (this.accept("unsafe")) return { kind: "unsafe", at, body: this.block() };
     if (this.accept("if")) {
       this.expect("(");
       const test = this.expr();
@@ -316,6 +357,8 @@ class Parser {
   private expr(min = 1): Expr {
     let left = this.prefix();
     for (;;) {
+      // The TypeScript scanner keeps closing angle brackets separate until expression parsing.
+      if (this.is(">")) this.token = this.scannerToken(this.scanner.reScanGreaterToken());
       const operator = this.token;
       const rank = precedence.get(operator.text);
       if (rank === undefined || rank < min) return left;
@@ -345,7 +388,8 @@ class Parser {
       if (this.accept("(")) {
         base = { kind: "call", at, callee: base, args: this.list(")", () => this.expr()) };
       } else if (this.accept(".")) {
-        base = { kind: "field", at, base, name: this.name().text };
+        const name = this.token.kind === ts.SyntaxKind.GetKeyword ? this.take() : this.name();
+        base = { kind: "field", at, base, name: name.text };
       } else if (this.accept("[")) {
         const index = this.expr();
         this.expect("]");
@@ -381,7 +425,7 @@ class Parser {
     if (this.accept("new")) {
       const name = this.name().text;
       let argument: TypeSyntax | undefined;
-      if (name === "Channel") {
+      if (name === "Channel" || sharedNames.includes(name as typeof sharedNames[number])) {
         this.expect("<");
         argument = this.type();
         this.expect(">");

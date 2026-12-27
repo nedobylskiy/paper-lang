@@ -6,7 +6,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <unistd.h>
+#endif
 
 enum { PAGE_BYTES = 4096, ARENA_BYTES = 65536 };
 
@@ -92,6 +96,14 @@ static void *allocate(size_t size, const char *at) {
 
 static void disk_io(PaperDomain *home, Page *page, bool write, const char *at) {
     size_t done = 0;
+#ifdef _WIN32
+    if (_fseeki64(home->disk, (int64_t)page->offset, SEEK_SET)) fail(at, "cannot seek tiered memory backing file");
+    done = write ? fwrite(page->data, 1, page->bytes, home->disk)
+                 : fread(page->data, 1, page->bytes, home->disk);
+    if (done != page->bytes || (write && fflush(home->disk))) {
+        fail(at, write ? "tiered memory write failed" : "tiered memory read failed");
+    }
+#else
     int fd = fileno(home->disk);
     while (done < page->bytes) {
         size_t left = page->bytes - done;
@@ -102,6 +114,7 @@ static void disk_io(PaperDomain *home, Page *page, bool write, const char *at) {
         if (result <= 0) fail(at, write ? "tiered memory write failed" : "tiered memory read failed");
         done += (size_t)result;
     }
+#endif
     if (write) home->write_bytes += done;
     else home->read_bytes += done;
 }
@@ -307,6 +320,15 @@ static uint32_t next_slot(const char *at) {
     return ++count;
 }
 
+static void reserve_disk(FILE *disk, uint64_t size, const char *at) {
+    if (size > INT64_MAX) fail(at, "cannot reserve tiered memory backing storage");
+#ifdef _WIN32
+    if (_chsize_s(_fileno(disk), size)) fail(at, "cannot reserve tiered memory backing storage");
+#else
+    if (ftruncate(fileno(disk), (off_t)size)) fail(at, "cannot reserve tiered memory backing storage");
+#endif
+}
+
 PaperBuffer paper_buffer_new(PaperDomain *home, uint64_t size, const char *at) {
     if (!size) return 0;
     home = domain(home);
@@ -317,7 +339,7 @@ PaperBuffer paper_buffer_new(PaperDomain *home, uint64_t size, const char *at) {
     slot->bytes = size;
     if (home->manager == PAPER_TIERED) {
         uint64_t end = add(home->file_end, size, at);
-        if (end > INT64_MAX || ftruncate(fileno(home->disk), (off_t)end)) fail(at, "cannot reserve tiered memory backing storage");
+        reserve_disk(home->disk, end, at);
         slot->offset = home->file_end;
         home->file_end = end;
     } else {
@@ -434,16 +456,20 @@ uint64_t paper_sequence_push(PaperSequence *sequence, uint64_t stride, const cha
     return sequence->length++;
 }
 
-void paper_sequence_print(PaperSequence *sequence, const char *at) {
+void paper_sequence_write(PaperSequence *sequence, FILE *stream, const char *at) {
     unsigned char scratch[512];
     PaperDomain *home = paper_domain_of(sequence);
     if (sequence->length) account(home, sizeof(scratch), at);
     for (uint64_t offset = 0; offset < sequence->length;) {
         uint64_t count = sequence->length - offset < sizeof(scratch) ? sequence->length - offset : sizeof(scratch);
         paper_buffer_read(sequence->buffer, home, offset, scratch, count, at);
-        if (fwrite(scratch, 1, count, stdout) != count) fail(at, "cannot write string to standard output");
+        if (fwrite(scratch, 1, count, stream) != count) fail(at, "cannot write string to output stream");
         offset += count;
     }
     if (sequence->length) home->resident -= sizeof(scratch);
+}
+
+void paper_sequence_print(PaperSequence *sequence, const char *at) {
+    paper_sequence_write(sequence, stdout, at);
     if (putchar('\n') == EOF) fail(at, "cannot write string to standard output");
 }
