@@ -36,7 +36,7 @@ Paper is **not** a JavaScript runtime or a promise of full TypeScript source com
 
 - [Paper Language and Runtime Specification (draft 0.1)](docs/SPECIFICATION.md)
 
-The specification describes the full language and its roadmap. This repository includes the Stage A compiler baseline, Stage B ownership and deterministic destruction, and the Stage C memory-domain prototype.
+The specification describes the full language and its roadmap. This repository includes the Stage A compiler baseline, Stage B ownership and deterministic destruction, the Stage C memory-domain prototype, and a Stage D prototype for effects and cooperative concurrency.
 
 ## Quick start
 
@@ -87,6 +87,16 @@ Owned graphs stay within one domain. Independent instances of the same manager t
 The compiler emits direct buffer accesses for statically known heap and arena domains, and uses checked bulk access for opaque or dynamically selected domains. The [native runtime](runtime/memory.h) validates the memory ABI version, domain membership, handle generation and byte bounds. The tiered budget covers tracked manager metadata, live handle entries, resident pages, direct allocations and bulk-copy scratch. Process RSS also includes the stack, allocator overhead, the global handle table's spare capacity and OS page cache. The prototype uses synchronous local managers and temporary backing files. User-defined managers, whole-domain transfer, concurrent relocation and persistent reopening are later work.
 
 The counters `memoryResident`, `memoryPeak`, `memoryLogical`, `memoryFaults`, `memoryEvictions`, `memoryReadBytes`, `memoryWriteBytes` and `memoryBudget` take a manager binding. For a runnable example, use `npm run paper -- run examples/domains.paper -O2`. Native builds link the runtime automatically. When linking emitted LLVM text or bitcode yourself, include `runtime/memory.c`, for example `clang domains.bc runtime/memory.c -lm -o domains`.
+
+## Effects and cooperative concurrency
+
+- `pure function` requires an empty inferred effect set. `local function` marks a function as execution-context-bound. The compiler propagates effects through recursive calls, imports and implicit destructors. Summaries in `emit-ir --stage hir` and `emit-ir --stage mir` include managed-memory reads, writes and allocations, `io`, `local`, `async`, and `channel` where applicable. The `exclusive` field identifies borrowed parameter positions that require write access. The runtime I/O built-ins have explicit compiler contracts.
+- Calling an `async function` from another async function schedules a task and returns a linear `Promise<T>`. The function can annotate the result as `T` or `Promise<T>`. `await task` consumes the handle and returns the result. `await yieldNow()` yields to other tasks. An await can stand alone or provide the entire initializer, simple local assignment value, or return value. The native entry point can be async and return `void` or `i32`. The executor runs tasks cooperatively on one OS thread.
+- An async function can take values by copy, managed arguments by explicit ownership transfer, and channel arguments by a retained endpoint reference. Live borrows and explicit memory selections cannot cross suspension. Tasks and channels stay in the default heap context. A task handle cannot be copied, passed as an argument or returned. `cancel(task)` consumes the handle and cancels unfinished work. Scope exit cancels unfinished tasks automatically and destroys completed results that were never awaited. Cancellation drops pending values and active owners in reverse scope order.
+- Declare a bounded FIFO with `const queue = new Channel<T>(capacity);`. The capacity is a positive `usize`. `await queue.send(value)` waits for space and returns `true` after enqueueing. A managed message must be fresh, moved or copied. A closed channel rejects a send, destroys its undelivered message and returns `false`. `await queue.receive()` waits for a message and takes ownership on delivery. `queue.close()` allows queued messages to drain. Receiving from a closed, empty queue or reaching executor deadlock cancels the task tree and exits with status 1. Dropping the last endpoint destroys any remaining messages.
+- Native builds link the executor automatically. When linking emitted LLVM text or bitcode yourself, include `runtime/async.c` for programs with async functions and `runtime/memory.c` when they also use explicit memory domains.
+
+Run the ownership-transferring [producer/consumer example](examples/pipeline.paper) with `npm run paper -- run examples/pipeline.paper -O2`.
 
 ## Examples and benchmarks
 

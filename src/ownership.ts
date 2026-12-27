@@ -11,6 +11,7 @@ function events(block: BasicBlock): Event[] {
 function successors(term: Term): number[] {
   if (term.kind === "goto") return [term.to];
   if (term.kind === "branch") return [term.yes, term.no];
+  if (term.kind === "suspend") return [term.ready];
   return [];
 }
 
@@ -23,7 +24,7 @@ function writes(mode: AccessMode, program: MProgram): boolean {
   return program.functions[mode.callee].exclusive.includes(mode.parameter);
 }
 
-function activeBlocks(fn: MFunction): Set<number> {
+export function activeBlocks(fn: MFunction): Set<number> {
   const reachable = new Set([0]);
   for (const id of reachable) {
     for (const target of successors(fn.blocks[id].term!)) reachable.add(target);
@@ -126,6 +127,12 @@ function checkLoans(fn: MFunction, program: MProgram, reachable: Set<number>): v
 
   for (const id of reachable) {
     const live = liveOut(fn.blocks[id]);
+    const term = fn.blocks[id].term!;
+    if (term.kind === "suspend" && live.size) {
+      const loan = loans.get([...live][0])!;
+      throw new PaperError(term.at, "borrow of '" + loan.root.name + "' from " + position(loan.at)
+        + " cannot cross await; end the borrow before suspension or use copy");
+    }
     for (const event of byBlock[id].slice().reverse()) {
       if (event.action === "keep") live.add(event.loan);
       if (event.action !== "access" && event.action !== "begin") continue;

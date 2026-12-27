@@ -1,0 +1,25 @@
+class Job {
+    id: i32;
+    drop(): void { print(this.id + 100); }
+}
+
+async function produce(output: Channel<Job>): void {
+    for (let id = 0; id < 3; id++) {
+        const job = new Job(id);
+        const sent = await output.send(move job);
+        if (!sent) return;
+    }
+    output.close();
+}
+
+async function main(): void {
+    const queue = new Channel<Job>(1);
+    const producer = produce(queue);
+
+    for (let i = 0; i < 3; i++) {
+        const job = await queue.receive();
+        print(job.id);
+    }
+
+    await producer;
+}

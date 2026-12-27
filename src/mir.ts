@@ -1,3 +1,4 @@
+import { inferEffects } from "./effects.js";
 import { bool, HBlock, HExpr, HFunction, HProgram, HStmt, Local, managed, origin, ownsValue, Place, Projection, Type, unit } from "./hir.js";
 import { ManagerKind, managers, MemoryCounter } from "./memory-contract.js";
 import { Span } from "./syntax.js";
@@ -32,7 +33,10 @@ export type Op = { at: Span } & (
   | { kind: "push"; base: Value; value: Value }
   | { kind: "copy"; out: Value; value: Value; domain: Domain }
   | { kind: "drop"; place: Address }
-  | { kind: "call"; out?: Value; callee: number | "print" | "writeByte"; args: Value[]; domain: Domain }
+  | { kind: "channel.new"; out: Value; capacity: Value; element: Type }
+  | { kind: "channel.close"; channel: Value }
+  | { kind: "channel.release"; place: Address }
+  | { kind: "call"; out?: Value; callee: number | "print" | "writeByte"; args: Value[]; domain: Domain; async?: boolean }
   | { kind: "domain.open"; out: Value; manager: ManagerKind; budget?: Value; exportable?: Value }
   | { kind: "domain.close"; place: Address }
   | { kind: "domain.enter" | "domain.leave"; manager: Value }
@@ -43,13 +47,18 @@ export type Term =
   | { kind: "goto"; to: number }
   | { kind: "branch"; condition: Value; yes: number; no: number }
   | { kind: "return"; value?: Value }
-  | { kind: "unreachable" };
+  | { kind: "unreachable" }
+  | { kind: "cancelled" }
+  | { kind: "suspend"; operation: "task" | "send" | "receive" | "yield"; at: Span;
+      handle?: Address; message?: Address; result?: Address; resume: number; ready: number; cancel: number };
 export interface BasicBlock { id: number; ops: Op[]; term?: Term }
 export interface MFunction {
   id: number; name: string; result: Type; at: Span; params: Value[]; parameters: Local[];
   slots: Slot[]; blocks: BasicBlock[]; exclusive: number[];
+  effects: string[]; async: boolean; exported: boolean; pure: boolean; local: boolean;
+  cancelStart?: number;
 }
-export interface MProgram { structs: HProgram["structs"]; functions: MFunction[]; entry: number; domains: boolean }
+export interface MProgram { structs: HProgram["structs"]; functions: MFunction[]; entry: number; domains: boolean; async: boolean }
 
 class Lower {
   private next = 0;
@@ -68,11 +77,25 @@ class Lower {
   run(): MFunction {
     const params = this.source.params.map(local => {
       const arg = this.value(local.type);
-      if (local.storage === "owner") this.checkDomain(arg, functionDomain, local.at);
-      this.store(this.local(local), arg, local.at);
+      const slot = this.local(local);
+      if (local.storage === "owner" && managed(local.type)) {
+        const input = this.source.async ? this.load(slot, local.at) : arg;
+        this.checkDomain(input, functionDomain, local.at);
+      }
+      if (!this.source.async) this.store(slot, arg, local.at);
       this.life(local.at, { action: "initialize", local });
       return arg;
     });
+    let cancelStart: number | undefined;
+    if (this.source.async) {
+      const initial = this.current;
+      const cancel = this.block();
+      this.current = cancel;
+      this.cleanup(0);
+      cancel.term = { kind: "cancelled" };
+      cancelStart = cancel.id;
+      this.current = initial;
+    }
     this.stmt(this.source.body);
     if (!this.current.term) {
       this.cleanup(0);
@@ -81,9 +104,9 @@ class Lower {
     for (const block of this.blocks) {
       if (!block.term) throw new Error("unterminated Paper MIR block in " + this.source.name);
     }
-    const { id, name, result, at } = this.source;
+    const { id, name, result, at, async, pure, local, exported } = this.source;
     return { id, name, result, at, params, parameters: this.source.params, slots: this.slots,
-      blocks: this.blocks, exclusive: [] };
+      blocks: this.blocks, exclusive: [], effects: [], async, pure, local, exported, cancelStart };
   }
 
   private value(type: Type): Value { return { id: this.next++, type }; }
@@ -135,7 +158,7 @@ class Lower {
   private stash(value: Value, at: Span): Address {
     const temporary = this.slot(value.type, "temporary", at);
     this.store(temporary, value, at);
-    if (managed(value.type)) this.temporaries.push(temporary);
+    if (managed(value.type) || value.type.kind === "promise") this.temporaries.push(temporary);
     return temporary;
   }
 
@@ -150,6 +173,9 @@ class Lower {
         if (local.storage === "owner") {
           this.access(local, local.at, "write");
           this.emit({ kind: "drop", at: local.at, place: this.locals.get(local.id)! });
+        }
+        if (local.type.kind === "channel") {
+          this.emit({ kind: "channel.release", at: local.at, place: this.locals.get(local.id)! });
         }
         if (local.type.kind === "manager") {
           this.emit({ kind: "domain.close", at: local.at, place: this.locals.get(local.id)! });
@@ -288,7 +314,7 @@ class Lower {
         this.checkDomain(rhs, destination, at);
         this.keep(protect, at);
         this.access(root, at, "write");
-        if (managed(to.type)) this.emit({ kind: "drop", at, place: to });
+        if (managed(to.type) || to.type.kind === "promise") this.emit({ kind: "drop", at, place: to });
         this.store(to, old ? this.binary(to.type, stmt.op.slice(0, -1), old, rhs, at) : rhs, at);
         if (stmt.target.kind === "local") this.life(at, { action: "initialize", local: stmt.target.local });
         this.flush(at);
@@ -360,6 +386,22 @@ class Lower {
   private expr(node: HExpr, destination = this.ambient): Value {
     const { at, type } = node;
     switch (node.kind) {
+      case "channel": {
+        if (type.kind !== "channel") throw new Error("expected channel");
+        const capacity = this.expr(node.capacity);
+        const out = this.value(type);
+        this.emit({ kind: "channel.new", at, out, capacity, element: type.element });
+        return out;
+      }
+      case "close":
+        this.emit({ kind: "channel.close", at, channel: this.expr(node.channel) });
+        return { id: -1, type: unit };
+      case "cancel": {
+        const task = this.expr(node.task);
+        this.emit({ kind: "drop", at, place: this.save(task, "cancelled task", at) });
+        return { id: -1, type: unit };
+      }
+      case "await": return this.suspend(node);
       case "literal": return this.constant(type, node.value, at);
       case "zero": {
         const out = this.value(type);
@@ -494,18 +536,49 @@ class Lower {
         });
         for (const loan of loans) this.keep(loan, at);
         const out = type.kind === "void" ? undefined : this.value(type);
-        this.emit({ kind: "call", out, callee: node.callee, args, at, domain: this.ambient });
+        this.emit({ kind: "call", out, callee: node.callee, args, at, domain: this.ambient, async: node.async });
         return out ?? { id: -1, type: unit };
       }
       case "borrow": throw new Error("borrow argument must be lowered as part of a call");
     }
   }
 
+  private save(value: Value, name: string, at: Span): Address {
+    const place = this.slot(value.type, name, at);
+    this.store(place, value, at);
+    return place;
+  }
+
+  private suspend(node: Extract<HExpr, { kind: "await" }>): Value {
+    const { at, type, operation } = node;
+    const handle = node.handle && this.save(this.expr(node.handle), "pending " + operation, at);
+    const message = node.message && this.save(this.expr(node.message), "pending message", at);
+    const result = type.kind === "void" ? undefined : this.slot(type, "await result", at);
+    this.flush(at);
+    const poll = this.block();
+    const ready = this.block();
+    const cancel = this.block();
+    this.go(poll);
+    poll.term = { kind: "suspend", operation, at, handle, message, result, resume: poll.id, ready: ready.id, cancel: cancel.id };
+    this.current = cancel;
+    if (operation === "task") this.emit({ kind: "drop", at, place: handle! });
+    if (message && managed(message.type)) this.emit({ kind: "drop", at, place: message });
+    this.cleanup(0);
+    cancel.term = { kind: "cancelled" };
+    this.current = ready;
+    return result ? this.load(result, at) : { id: -1, type: unit };
+  }
+
 }
 
 export function lower(program: HProgram): MProgram {
   const lowered = { structs: program.structs, functions: program.functions.map(fn => new Lower(fn).run()),
-    entry: program.entry, domains: program.domains };
+    entry: program.entry, domains: program.domains, async: program.functions.some(fn => fn.async) };
   verifyOwnership(lowered);
+  inferEffects(lowered);
+  for (const fn of lowered.functions) {
+    program.functions[fn.id].effects = fn.effects;
+    program.functions[fn.id].exclusive = fn.exclusive;
+  }
   return lowered;
 }

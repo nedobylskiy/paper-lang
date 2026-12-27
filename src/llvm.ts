@@ -1,5 +1,5 @@
-import { intRange, Int, managed, Managed, Type, u8 } from "./hir.js";
-import { Address, Domain, MFunction, MProgram, Op, Value } from "./mir.js";
+import { asyncHandle, intRange, Int, managed, Managed, Type, u8 } from "./hir.js";
+import { Address, Domain, MFunction, MProgram, Op, Term, Value } from "./mir.js";
 import { bytesOf, NativeMemory, recordLayout, sequenceLayout } from "./native-memory.js";
 import { managers, memoryAbiVersion, memoryCounters } from "./memory-contract.js";
 import { Span } from "./syntax.js";
@@ -14,7 +14,7 @@ function llvmType(type: Type): string {
     case "void": return "void";
     case "array": return "[" + type.length + " x " + llvmType(type.element) + "]";
     case "struct": return recordLayout(type);
-    case "class": case "dynamic": case "string": case "manager": return "ptr";
+    case "class": case "dynamic": case "string": case "manager": case "promise": case "channel": return "ptr";
   }
 }
 
@@ -30,10 +30,25 @@ const compare = new Map([
 ]);
 const arithmetic = new Map([["+", "add"], ["-", "sub"], ["*", "mul"], ["/", "div"], ["%", "rem"]]);
 
+const asyncDeclarations = [
+  "declare ptr @paper_task_start(i64, i64, i64, ptr, ptr, ptr)",
+  "declare ptr @paper_task_frame(ptr)",
+  "declare void @paper_task_drop(ptr)",
+  "declare i32 @paper_task_take(ptr, ptr)",
+  "declare i32 @paper_task_run(ptr, ptr, ptr)",
+  "declare ptr @paper_channel_new(i64, i64, ptr, ptr)",
+  "declare void @paper_channel_retain(ptr)",
+  "declare void @paper_channel_release(ptr)",
+  "declare void @paper_channel_close(ptr)",
+  "declare i32 @paper_channel_send(ptr, ptr)",
+  "declare i32 @paper_channel_receive(ptr, ptr, ptr)",
+];
+
 class LLVM {
   private readonly strings = new Map<string, { name: string; size: number; definition: string }>();
   readonly declarations = new Set<string>();
   readonly memory: NativeMemory;
+  private readonly dropCallbacks = new Map<string, string>();
 
   constructor(private readonly program: MProgram) {
     this.memory = new NativeMemory(program.structs, llvmType, this.declarations, program.domains);
@@ -54,6 +69,28 @@ class LLVM {
     return value;
   }
 
+  dropCallback(type: Type): string {
+    if (!managed(type)) return "null";
+    const drop = this.memory.drop(type);
+    const cached = this.dropCallbacks.get(drop);
+    if (cached) return cached;
+    const name = "@paper.async.drop." + this.dropCallbacks.size;
+    this.dropCallbacks.set(drop, name);
+    return name;
+  }
+
+  private asyncMain(main: MFunction, fn: string): string {
+    const site = this.string(main.at.file + ":" + main.at.line + ":" + main.at.column).name;
+    const returnsInt = main.result.kind !== "void";
+    return ["define i32 @main() {",
+      "  %root = call ptr " + fn,
+      ...(returnsInt ? ["  %result = alloca i32", "  store i32 0, ptr %result"] : []),
+      "  %run = call i32 @paper_task_run(ptr %root, ptr " + (returnsInt ? "%result" : "null") + ", ptr " + site + ")",
+      ...(returnsInt ? ["  %value = load i32, ptr %result", "  %ok = icmp eq i32 %run, 0",
+        "  %exit = select i1 %ok, i32 %value, i32 %run"] : []),
+      "  ret i32 " + (returnsInt ? "%exit" : "%run"), "}"].join("\n");
+  }
+
   module(): string {
     const program = this.program;
     const structs = program.structs.map(record =>
@@ -62,12 +99,16 @@ class LLVM {
     const runtime = this.memory.definitions();
     const main = program.functions[program.entry];
     const fn = "@paper.fn." + main.id + (program.domains ? "(ptr null)" : "()");
-    const wrapper = main.result.kind === "void"
+    const wrapper = main.async ? this.asyncMain(main, fn) : main.result.kind === "void"
       ? "define i32 @main() {\n  call void " + fn + "\n  ret i32 0\n}"
       : "define i32 @main() {\n  %status = call i32 " + fn + "\n  ret i32 %status\n}";
     return ['target triple = "' + target + '"', ...structs, ...runtime.layouts,
       ...Array.from(this.strings.values(), s => s.definition),
-      ...this.declarations, ...runtime.functions, ...functions, wrapper].join("\n\n") + "\n";
+      ...(program.async ? asyncDeclarations : []), ...this.declarations, ...runtime.functions,
+      ...Array.from(this.dropCallbacks, ([drop, name]) =>
+        "define internal void " + name + "(ptr %slot) {\n  %value = load ptr, ptr %slot\n"
+        + "  store ptr null, ptr %slot\n  call void " + drop + "(ptr %value)\n  ret void\n}"),
+      ...functions, wrapper].join("\n\n") + "\n";
   }
 }
 
@@ -86,29 +127,131 @@ class FunctionLLVM {
   run(): string {
     const params = this.fn.params.map(value => this.typed(value));
     if (this.module.domains) params.unshift("ptr %paper.ambient");
-    this.lines.push("define internal " + llvmType(this.fn.result) + " @paper.fn." + this.fn.id + "(" + params.join(", ") + ") {");
+    const name = "@paper.fn." + this.fn.id;
+    if (this.fn.async) {
+      this.lines.push("define internal i32 " + name + ".step(ptr %frame, i32 %cancel) {", "entry:");
+      this.dispatch();
+    } else {
+      this.lines.push("define internal " + llvmType(this.fn.result) + " " + name + "(" + params.join(", ") + ") {");
+    }
     for (const block of this.fn.blocks) {
       this.lines.push("bb" + block.id + ":");
-      if (block.id === 0) {
+      if (block.id === 0 && !this.fn.async) {
         for (const slot of this.fn.slots) {
           this.emit(this.reg(slot) + " = alloca " + llvmType(slot.type));
-          if (managed(slot.type) || slot.type.kind === "manager") this.emit("store ptr null, ptr " + this.reg(slot));
+          if (managed(slot.type) || slot.type.kind === "manager" || asyncHandle(slot.type)) {
+            this.emit("store ptr null, ptr " + this.reg(slot));
+          }
         }
       }
       for (const op of block.ops) this.operation(op);
-      const term = block.term!;
-      switch (term.kind) {
-        case "goto": this.emit("br label %bb" + term.to); break;
-        case "branch":
-          this.emit("br " + this.typed(term.condition) + ", label %bb" + term.yes + ", label %bb" + term.no);
-          break;
-        case "return": this.emit("ret " + (term.value ? this.typed(term.value) : "void")); break;
-        case "unreachable": this.emit("unreachable"); break;
-      }
+      this.terminate(block.term!);
     }
     this.lines.push("}");
     this.lines.splice(2, 0, ...this.stack);
-    return this.lines.join("\n");
+    const body = this.lines.join("\n");
+    return this.fn.async ? this.constructorIR(name, params) + "\n\n" + body : body;
+  }
+
+  private get frameType(): string { return "%paper.frame." + this.fn.id; }
+
+  private field(index: number, base = "%frame"): string {
+    return "getelementptr " + this.frameType + ", ptr " + base + ", i32 0, i32 " + index;
+  }
+
+  private constructorIR(name: string, params: string[]): string {
+    const result = this.fn.result.kind === "void" ? "i8" : llvmType(this.fn.result);
+    const fields = ["i32", result, ...this.fn.slots.map(slot => llvmType(slot.type))];
+    const offset = "ptrtoint (ptr getelementptr (" + this.frameType + ", ptr null, i32 0, i32 1) to i64)";
+    const size = this.fn.result.kind === "void" ? "0" : bytesOf(result);
+    const drop = this.module.dropCallback(this.fn.result);
+    const lines = [
+      this.frameType + " = type { " + fields.join(", ") + " }",
+      "define internal ptr " + name + "(" + params.join(", ") + ") {",
+      "  %task = call ptr @paper_task_start(i64 " + bytesOf(this.frameType) + ", i64 " + offset
+        + ", i64 " + size + ", ptr " + name + ".step, ptr " + drop + ", ptr " + this.site(this.fn.at) + ")",
+      "  %frame = call ptr @paper_task_frame(ptr %task)",
+    ];
+    // Parameter slots are the first frame slots, in declaration order.
+    this.fn.params.forEach((value, index) => {
+      if (value.type.kind === "channel") lines.push("  call void @paper_channel_retain(" + this.typed(value) + ")");
+      lines.push("  %param" + index + " = " + this.field(index + 2),
+        "  store " + this.typed(value) + ", ptr %param" + index);
+    });
+    lines.push("  ret ptr %task", "}");
+    return lines.join("\n");
+  }
+
+  private dispatch(): void {
+    this.emit("%state = " + this.field(0));
+    this.emit("%result = " + this.field(1));
+    this.fn.slots.forEach((slot, index) => this.emit(this.reg(slot) + " = " + this.field(index + 2)));
+    this.emit("%pc = load i32, ptr %state");
+    this.emit("%stopping = icmp ne i32 %cancel, 0");
+    this.emit("br i1 %stopping, label %cancel.dispatch, label %resume.dispatch");
+    const suspension = this.fn.blocks.flatMap(block => block.term?.kind === "suspend" ? [block.term] : []);
+    this.lines.push("resume.dispatch:");
+    this.emit("switch i32 %pc, label %invalid [i32 0, label %bb0");
+    for (const term of suspension) {
+      this.emit("  i32 " + term.resume + ", label %bb" + (term.operation === "yield" ? term.ready : term.resume));
+    }
+    this.emit("]");
+    this.lines.push("cancel.dispatch:");
+    this.emit("switch i32 %pc, label %invalid [i32 0, label %bb" + this.fn.cancelStart);
+    for (const term of suspension) this.emit("  i32 " + term.resume + ", label %bb" + term.cancel);
+    this.emit("]");
+    this.lines.push("invalid:");
+    this.emit("unreachable");
+  }
+
+  private terminate(term: Term): void {
+    switch (term.kind) {
+      case "goto": this.emit("br label %bb" + term.to); break;
+      case "branch":
+        this.emit("br " + this.typed(term.condition) + ", label %bb" + term.yes + ", label %bb" + term.no);
+        break;
+      case "return":
+        if (this.fn.async) {
+          if (term.value) this.emit("store " + this.typed(term.value) + ", ptr %result");
+          this.emit("ret i32 1");
+        } else {
+          this.emit("ret " + (term.value ? this.typed(term.value) : "void"));
+        }
+        break;
+      case "unreachable": this.emit("unreachable"); break;
+      case "cancelled": this.emit("ret i32 1"); break;
+      case "suspend": this.suspend(term); break;
+    }
+  }
+
+  private suspend(term: Extract<Term, { kind: "suspend" }>): void {
+    this.emit("store i32 " + term.resume + ", ptr %state");
+    if (term.operation === "yield") {
+      this.emit("ret i32 2");
+      return;
+    }
+    const status = this.tmp();
+    const result = term.result ? this.reg(term.result) : "null";
+    if (term.operation === "task") {
+      this.emit(status + " = call i32 @paper_task_take(ptr " + this.reg(term.handle!) + ", ptr " + result + ")");
+    } else {
+      const channel = this.tmp();
+      this.emit(channel + " = load ptr, ptr " + this.reg(term.handle!));
+      if (term.operation === "send") {
+        this.emit(status + " = call i32 @paper_channel_send(ptr " + channel + ", ptr " + this.reg(term.message!) + ")");
+        const sent = this.tmp();
+        this.emit(sent + " = icmp eq i32 " + status + ", 1");
+        this.emit("store i1 " + sent + ", ptr " + result);
+      } else {
+        this.emit(status + " = call i32 @paper_channel_receive(ptr " + channel + ", ptr " + result
+          + ", ptr " + this.site(term.at) + ")");
+      }
+    }
+    const ready = this.tmp();
+    this.emit(ready + " = icmp ne i32 " + status + ", 0");
+    this.emit("br i1 " + ready + ", label %bb" + term.ready + ", label %pending" + term.resume);
+    this.lines.push("pending" + term.resume + ":");
+    this.emit("ret i32 0");
   }
 
   private reg(value: { id: number }): string { return this.inline.get(value.id) ?? "%v" + value.id; }
@@ -134,6 +277,21 @@ class FunctionLLVM {
   private operation(op: Op): void {
     switch (op.kind) {
       case "lifetime": break;
+      case "channel.new":
+        this.emit(this.reg(op.out) + " = call ptr @paper_channel_new(" + this.typed(op.capacity) + ", i64 "
+          + bytesOf(llvmType(op.element)) + ", ptr " + this.module.dropCallback(op.element)
+          + ", ptr " + this.site(op.at) + ")");
+        break;
+      case "channel.close":
+        this.emit("call void @paper_channel_close(" + this.typed(op.channel) + ")");
+        break;
+      case "channel.release": {
+        const channel = this.tmp();
+        this.load(op.place, channel, op.at);
+        this.store(op.place, "null", op.at);
+        this.emit("call void @paper_channel_release(ptr " + channel + ")");
+        break;
+      }
       case "domain.enter": case "domain.leave": break;
       case "domain.open": {
         const budget = op.budget ? this.reg(op.budget) : "0";
@@ -209,7 +367,8 @@ class FunctionLLVM {
         const value = this.tmp();
         this.load(op.place, value, op.at);
         this.store(op.place, "null", op.at);
-        this.emit("call void " + this.module.memory.drop(op.place.type as Managed) + "(ptr " + value + ")");
+        const drop = op.place.type.kind === "promise" ? "@paper_task_drop" : this.module.memory.drop(op.place.type as Managed);
+        this.emit("call void " + drop + "(ptr " + value + ")");
         break;
       }
       case "constant":
@@ -301,7 +460,7 @@ class FunctionLLVM {
   }
 
   private domain(domain: Domain): string {
-    if (domain.kind === "ambient") return "%paper.ambient";
+    if (domain.kind === "ambient") return this.fn.async ? "null" : "%paper.ambient";
     if (domain.kind === "manager") return this.reg(domain.value);
     return this.ownerDomain(this.reg(domain.value));
   }

@@ -56,7 +56,7 @@ function options(args: string[]): Options {
   return opts;
 }
 
-function assemble(ir: string, dir: string, output: string, opts: Options, domains: boolean): void {
+function assemble(ir: string, dir: string, output: string, opts: Options, domains: boolean, async: boolean): void {
   if (opts.emit === "llvm-ir") {
     writeFileSync(output, ir);
     return;
@@ -68,6 +68,7 @@ function assemble(ir: string, dir: string, output: string, opts: Options, domain
   if (opts.emit === "llvm-bc") args.push("-emit-llvm", "-c");
   else {
     if (domains) args.push("-x", "c", fileURLToPath(new URL("../runtime/memory.c", import.meta.url)));
+    if (async) args.push("-x", "c", fileURLToPath(new URL("../runtime/async.c", import.meta.url)));
     args.push("-lm");
   }
   const result = spawnSync(clang, args, { stdio: "inherit" });
@@ -103,7 +104,7 @@ function main(args: string[]): number {
     const dir = mkdtempSync(join(tmpdir(), "paper-run-"));
     try {
       const executable = join(dir, "program");
-      assemble(ir, dir, executable, opts, mir.domains);
+      assemble(ir, dir, executable, opts, mir.domains, mir.async);
       const result = spawnSync(executable, [], { stdio: "inherit" });
       if (result.error) throw result.error;
       if (result.signal) throw new Error("program terminated with " + result.signal);
@@ -119,7 +120,7 @@ function main(args: string[]): number {
   const dir = mkdtempSync(join(dirname(output), ".paper-build-"));
   try {
     const staging = join(dir, "artifact");
-    assemble(ir, dir, staging, opts, mir.domains);
+    assemble(ir, dir, staging, opts, mir.domains, mir.async);
     renameSync(staging, output);
     console.log(relative(process.cwd(), output));
   } finally {

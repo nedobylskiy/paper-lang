@@ -23,13 +23,13 @@ export class PaperError extends Error {
 }
 
 export interface Node { at: Span }
-export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length?: string });
+export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length?: string } | { generic: "Promise" | "Channel"; argument: TypeSyntax });
 export interface Field extends Node { name: string; type: TypeSyntax; moved?: boolean }
 export interface Struct extends Node {
   kind: "struct" | "class"; name: string; exported: boolean; fields: Field[]; drop?: Block;
 }
 export interface Func extends Node {
-  kind: "function"; name: string; exported: boolean; params: Field[]; result?: TypeSyntax; body: Block;
+  kind: "function"; name: string; exported: boolean; params: Field[]; result?: TypeSyntax; body: Block; async?: boolean; pure?: boolean; local?: boolean;
 }
 export interface Import extends Node { kind: "import"; names: { name: string; alias: string }[]; path: string }
 export type Decl = Struct | Func | Import;
@@ -52,7 +52,8 @@ export type Expr = Node & (
   | { kind: "bool"; value: boolean }
   | { kind: "unary"; op: string; value: Expr }
   | { kind: "transfer"; op: "move" | "copy"; value: Expr }
-  | { kind: "new"; name: string; args: Expr[] }
+  | { kind: "new"; name: string; args: Expr[]; argument?: TypeSyntax }
+  | { kind: "await"; value: Expr }
   | { kind: "binary"; op: string; left: Expr; right: Expr }
   | { kind: "cast"; value: Expr; target: TypeSyntax }
   | { kind: "call"; callee: Expr; args: Expr[] }
@@ -161,6 +162,12 @@ class Parser {
         continue;
       }
       const exported = this.accept("export");
+      const modifiers = new Set<string>();
+      while (["async", "pure", "local"].includes(this.token.text)) {
+        const modifier = this.take();
+        if (modifiers.has(modifier.text)) throw new PaperError(modifier.at, "duplicate " + modifier.text + " modifier");
+        modifiers.add(modifier.text);
+      }
       if (this.accept("function")) {
         const name = this.name().text;
         this.expect("(");
@@ -169,7 +176,10 @@ class Parser {
           return { ...this.field(), moved };
         });
         const result = this.accept(":") ? this.type() : undefined;
-        decls.push({ kind: "function", at, name, exported, params, result, body: this.block() });
+        decls.push({ kind: "function", at, name, exported, params, result, body: this.block(),
+          async: modifiers.has("async"), pure: modifiers.has("pure"), local: modifiers.has("local") });
+      } else if (modifiers.size) {
+        this.error("expected function after modifiers");
       } else if (this.is("struct") || this.is("class")) {
         const kind = this.take().text as Struct["kind"];
         const name = this.name().text;
@@ -207,6 +217,11 @@ class Parser {
   private type(): TypeSyntax {
     const name = this.is("void") || this.is("auto") || this.is("string") ? this.take() : this.name();
     let type: TypeSyntax = { name: name.text, at: name.at };
+    if (name.text === "Promise" || name.text === "Channel") {
+      this.expect("<");
+      type = { generic: name.text, argument: this.type(), at: name.at };
+      this.expect(">");
+    }
     while (this.accept("[")) {
       if (this.accept("]")) {
         type = { element: type, at: name.at };
@@ -312,6 +327,10 @@ class Parser {
   }
 
   private prefix(): Expr {
+    if (this.is("await")) {
+      const { at } = this.take();
+      return { kind: "await", at, value: this.prefix() };
+    }
     if (["-", "+", "!"].includes(this.token.text)) {
       const { at, text: op } = this.take();
       return { kind: "unary", at, op, value: this.prefix() };
@@ -361,8 +380,14 @@ class Parser {
     if (this.accept("this")) return { kind: "name", at, text };
     if (this.accept("new")) {
       const name = this.name().text;
+      let argument: TypeSyntax | undefined;
+      if (name === "Channel") {
+        this.expect("<");
+        argument = this.type();
+        this.expect(">");
+      }
       this.expect("(");
-      return { kind: "new", at, name, args: this.list(")", () => this.expr()) };
+      return { kind: "new", at, name, argument, args: this.list(")", () => this.expr()) };
     }
     if (this.accept("true")) return { kind: "bool", at, value: true };
     if (this.accept("false")) return { kind: "bool", at, value: false };
