@@ -1,0 +1,52 @@
+// Rabinowitz–Wagon spigot. Keep extra digits internally and print 1000 after the decimal point.
+function digit(value: i32, position: i32): void {
+    if (position == 0 || position > 1001) {
+        return;
+    }
+    writeByte((48 + value) as u8);
+    if (position == 1) {
+        writeByte(46);
+    }
+}
+
+function main(): void {
+    const iterations = 1011;
+    const length = 3370;
+    let remainders: i32[3370] = zero();
+    for (let i = 0; i < length; i++) {
+        remainders[i] = 2;
+    }
+    let pending = 0;
+    let nines = 0;
+    let position = 0;
+    for (let iteration = 0; iteration < iterations; iteration++) {
+        let q = 0;
+        for (let i = length; i > 0; i--) {
+            const divisor = 2 * i - 1;
+            const x = 10 * remainders[i - 1] + q * i;
+            remainders[i - 1] = x % divisor;
+            q = x / divisor;
+        }
+        remainders[0] = q % 10;
+        q /= 10;
+        if (q == 9) {
+            nines += 1;
+        } else {
+            let carry = 0;
+            if (q == 10) {
+                carry = 1;
+                q = 0;
+            }
+            digit(pending + carry, position);
+            position += 1;
+            while (nines > 0) {
+                digit((9 + carry) % 10, position);
+                position += 1;
+                nines -= 1;
+            }
+            pending = q;
+        }
+    }
+    digit(pending, position);
+    writeByte(10);
+}

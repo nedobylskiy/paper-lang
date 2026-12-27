@@ -1,0 +1,10 @@
+function fib(n: i32): i64 {
+    if (n < 2) {
+        return n as i64;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+function main(): void {
+    print(fib(36));
+}

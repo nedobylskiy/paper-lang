@@ -1,0 +1,5 @@
+import { triangular as sumTo } from "./numbers.paper";
+
+function main(): void {
+    print(sumTo(100));
+}

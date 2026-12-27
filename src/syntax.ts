@@ -1,0 +1,338 @@
+import ts from "typescript";
+
+export interface Source {
+  file: string;
+  text: string;
+  lines: number[];
+}
+
+export interface Span {
+  file: string;
+  line: number;
+  column: number;
+}
+
+export class PaperError extends Error {
+  constructor(public readonly span: Span, message: string) {
+    super(message);
+  }
+
+  override toString(): string {
+    return this.span.file + ":" + this.span.line + ":" + this.span.column + ": error: " + this.message;
+  }
+}
+
+export interface Node { at: Span }
+export type TypeSyntax = Node & ({ name: string } | { element: TypeSyntax; length: string });
+export interface Field extends Node { name: string; type: TypeSyntax }
+export interface Struct extends Node { kind: "struct"; name: string; exported: boolean; fields: Field[] }
+export interface Func extends Node {
+  kind: "function"; name: string; exported: boolean; params: Field[]; result?: TypeSyntax; body: Block;
+}
+export interface Import extends Node { kind: "import"; names: { name: string; alias: string }[]; path: string }
+export type Decl = Struct | Func | Import;
+export interface Block extends Node { kind: "block"; body: Stmt[] }
+
+export type Stmt = Block | (Node & (
+  | { kind: "local"; mutable: boolean; name: string; annotation?: TypeSyntax; init: Expr }
+  | { kind: "if"; test: Expr; yes: Stmt; no?: Stmt }
+  | { kind: "while"; test: Expr; body: Stmt }
+  | { kind: "for"; init?: Stmt; test?: Expr; step?: Stmt; body: Stmt }
+  | { kind: "return"; value?: Expr }
+  | { kind: "break" | "continue" }
+  | { kind: "assign"; target: Expr; op: string; value: Expr }
+  | { kind: "expr"; value: Expr }
+));
+
+export type Expr = Node & (
+  | { kind: "name" | "number"; text: string }
+  | { kind: "bool"; value: boolean }
+  | { kind: "unary"; op: string; value: Expr }
+  | { kind: "binary"; op: string; left: Expr; right: Expr }
+  | { kind: "cast"; value: Expr; target: TypeSyntax }
+  | { kind: "call"; callee: Expr; args: Expr[] }
+  | { kind: "field"; base: Expr; name: string }
+  | { kind: "index"; base: Expr; index: Expr }
+  | { kind: "array"; items: Expr[] }
+  | { kind: "record"; fields: { name: string; value: Expr; at: Span }[] }
+);
+
+const precedence = new Map([
+  ["||", 1], ["&&", 2], ["==", 3], ["!=", 3], ["===", 3], ["!==", 3],
+  ["<", 4], ["<=", 4], [">", 4], [">=", 4], ["as", 5],
+  ["+", 6], ["-", 6], ["*", 7], ["/", 7], ["%", 7],
+]);
+
+const reserved = new Set([
+  "struct", "auto", "memory", "unsafe", "pure", "local", "move", "copy", "transient",
+]);
+
+interface Token { kind: ts.SyntaxKind; text: string; value: string; at: Span }
+
+class Parser {
+  private readonly scanner: ts.Scanner;
+  private token: Token;
+
+  constructor(private readonly source: Source) {
+    this.scanner = ts.createScanner(ts.ScriptTarget.ESNext, true, ts.LanguageVariant.Standard, source.text,
+      error => {
+        throw new PaperError(this.position(this.scanner.getTextPos()), error.message);
+      });
+    this.token = this.scan();
+  }
+
+  private position(offset: number): Span {
+    let low = 0;
+    let high = this.source.lines.length;
+    while (low + 1 < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (this.source.lines[middle] <= offset) low = middle;
+      else high = middle;
+    }
+    return { file: this.source.file, line: low + 1, column: offset - this.source.lines[low] + 1 };
+  }
+
+  private scan(): Token {
+    const kind = this.scanner.scan();
+    return { kind, text: this.scanner.getTokenText(), value: this.scanner.getTokenValue(),
+      at: this.position(this.scanner.getTokenStart()) };
+  }
+
+  private take(): Token {
+    const old = this.token;
+    this.token = this.scan();
+    return old;
+  }
+
+  private is(text: string): boolean { return this.token.text === text; }
+
+  private accept(text: string): boolean {
+    if (!this.is(text)) return false;
+    this.take();
+    return true;
+  }
+
+  private expect(text: string): Token {
+    if (!this.is(text)) this.error("expected '" + text + "'");
+    return this.take();
+  }
+
+  private error(message: string): never {
+    const near = this.token.text ? " near " + JSON.stringify(this.token.text) : " at end of file";
+    throw new PaperError(this.token.at, message + near);
+  }
+
+  private name(): Token {
+    if (this.token.kind !== ts.SyntaxKind.Identifier || reserved.has(this.token.text) ||
+        !/^[A-Za-z_][A-Za-z_0-9]*$/.test(this.token.text)) this.error("expected an ASCII identifier");
+    return this.take();
+  }
+
+  private list<T>(end: string, item: () => T): T[] {
+    const values: T[] = [];
+    while (!this.is(end)) {
+      values.push(item());
+      if (!this.accept(",")) break;
+    }
+    this.expect(end);
+    return values;
+  }
+
+  module(): Decl[] {
+    const decls: Decl[] = [];
+    while (this.token.kind !== ts.SyntaxKind.EndOfFileToken) {
+      const at = this.token.at;
+      if (this.accept("import")) {
+        this.expect("{");
+        const names = this.list("}", () => {
+          const name = this.name().text;
+          return { name, alias: this.accept("as") ? this.name().text : name };
+        });
+        this.expect("from");
+        if (this.token.kind as ts.SyntaxKind !== ts.SyntaxKind.StringLiteral) this.error("expected a module path string");
+        const path = this.take().value;
+        this.expect(";");
+        decls.push({ kind: "import", at, names, path });
+        continue;
+      }
+      const exported = this.accept("export");
+      if (this.accept("function")) {
+        const name = this.name().text;
+        this.expect("(");
+        const params = this.list(")", () => this.field());
+        const result = this.accept(":") ? this.type() : undefined;
+        decls.push({ kind: "function", at, name, exported, params, result, body: this.block() });
+      } else if (this.accept("struct")) {
+        const name = this.name().text;
+        this.expect("{");
+        const fields: Field[] = [];
+        while (!this.accept("}")) {
+          fields.push(this.field());
+          this.expect(";");
+        }
+        decls.push({ kind: "struct", at, name, exported, fields });
+      } else {
+        this.error("unsupported module syntax; expected a function, struct or named import");
+      }
+    }
+    return decls;
+  }
+
+  private field(): Field {
+    const { text: name, at } = this.name();
+    this.expect(":");
+    return { at, name, type: this.type() };
+  }
+
+  private type(): TypeSyntax {
+    const name = this.is("void") || this.is("auto") ? this.take() : this.name();
+    let type: TypeSyntax = { name: name.text, at: name.at };
+    while (this.accept("[")) {
+      if (this.token.kind !== ts.SyntaxKind.NumericLiteral || !/^[0-9][0-9_]*$/.test(this.token.text)) {
+        this.error("expected a decimal fixed array length");
+      }
+      type = { element: type, length: this.take().text, at: name.at };
+      this.expect("]");
+    }
+    return type;
+  }
+
+  private block(): Block {
+    const at = this.expect("{").at;
+    const body: Stmt[] = [];
+    while (!this.accept("}")) body.push(this.statement());
+    return { kind: "block", at, body };
+  }
+
+  private statement(): Stmt {
+    const at = this.token.at;
+    if (this.is("{")) return this.block();
+    if (this.accept("if")) {
+      this.expect("(");
+      const test = this.expr();
+      this.expect(")");
+      const yes = this.statement();
+      const no = this.accept("else") ? this.statement() : undefined;
+      return { kind: "if", at, test, yes, no };
+    }
+    if (this.accept("while")) {
+      this.expect("(");
+      const test = this.expr();
+      this.expect(")");
+      return { kind: "while", at, test, body: this.statement() };
+    }
+    if (this.accept("for")) {
+      this.expect("(");
+      const init = this.is(";") ? undefined : this.simple(true);
+      this.expect(";");
+      const test = this.is(";") ? undefined : this.expr();
+      this.expect(";");
+      const step = this.is(")") ? undefined : this.simple(false);
+      this.expect(")");
+      return { kind: "for", at, init, test, step, body: this.statement() };
+    }
+    if (this.accept("return")) {
+      const value = this.is(";") ? undefined : this.expr();
+      this.expect(";");
+      return { kind: "return", at, value };
+    }
+    if (this.is("break") || this.is("continue")) {
+      const kind = this.take().text as "break" | "continue";
+      this.expect(";");
+      return { kind, at };
+    }
+    const result = this.simple(true);
+    this.expect(";");
+    return result;
+  }
+
+  private simple(allowLocal: boolean): Stmt {
+    const at = this.token.at;
+    if (allowLocal && (this.is("let") || this.is("const"))) {
+      const mutable = this.take().text === "let";
+      const name = this.name().text;
+      const annotation = this.accept(":") ? this.type() : undefined;
+      this.expect("=");
+      return { kind: "local", at, mutable, name, annotation, init: this.expr() };
+    }
+    const lhs = this.expr();
+    if (["=", "+=", "-=", "*=", "/=", "%="].includes(this.token.text)) {
+      const op = this.take().text;
+      return { kind: "assign", at, target: lhs, op, value: this.expr() };
+    }
+    if (this.is("++") || this.is("--")) {
+      const op = this.take().text === "++" ? "+=" : "-=";
+      return { kind: "assign", at, target: lhs, op, value: { kind: "number", text: "1", at } };
+    }
+    return { kind: "expr", at, value: lhs };
+  }
+
+  private expr(min = 1): Expr {
+    let left = this.prefix();
+    for (;;) {
+      const operator = this.token;
+      const rank = precedence.get(operator.text);
+      if (rank === undefined || rank < min) return left;
+      this.take();
+      left = operator.text === "as"
+        ? { kind: "cast", at: operator.at, value: left, target: this.type() }
+        : { kind: "binary", at: operator.at, op: operator.text, left, right: this.expr(rank + 1) };
+    }
+  }
+
+  private prefix(): Expr {
+    if (["-", "+", "!"].includes(this.token.text)) {
+      const { at, text: op } = this.take();
+      return { kind: "unary", at, op, value: this.prefix() };
+    }
+    let base = this.primary();
+    for (;;) {
+      const at = this.token.at;
+      if (this.accept("(")) {
+        base = { kind: "call", at, callee: base, args: this.list(")", () => this.expr()) };
+      } else if (this.accept(".")) {
+        base = { kind: "field", at, base, name: this.name().text };
+      } else if (this.accept("[")) {
+        const index = this.expr();
+        this.expect("]");
+        base = { kind: "index", at, base, index };
+      } else {
+        return base;
+      }
+    }
+  }
+
+  private primary(): Expr {
+    const { at, kind, text } = this.token;
+    if (this.accept("(")) {
+      const value = this.expr();
+      this.expect(")");
+      return value;
+    }
+    if (this.accept("[")) return { kind: "array", at, items: this.list("]", () => this.expr()) };
+    if (this.accept("{")) {
+      const fields = this.list("}", () => {
+        const name = this.name();
+        this.expect(":");
+        return { name: name.text, at: name.at, value: this.expr() };
+      });
+      return { kind: "record", at, fields };
+    }
+    if (kind === ts.SyntaxKind.NumericLiteral) {
+      this.take();
+      return { kind: "number", at, text };
+    }
+    if (this.accept("true")) return { kind: "bool", at, value: true };
+    if (this.accept("false")) return { kind: "bool", at, value: false };
+    if (kind === ts.SyntaxKind.Identifier) return { kind: "name", at, text: this.name().text };
+    return this.error("unsupported expression");
+  }
+}
+
+export function parse(file: string, text: string): Decl[] {
+  const lines = [0];
+  for (const newline of text.matchAll(/\r\n|[\r\n\u2028\u2029]/g)) {
+    lines.push(newline.index + newline[0].length);
+  }
+  return new Parser({ file, text, lines }).module();
+}

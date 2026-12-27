@@ -1,0 +1,16 @@
+function gcd(a: i32, b: i32): i32 {
+    let x = a;
+    let y = b;
+    while (y != 0) {
+        const remainder = x % y;
+        x = y;
+        y = remainder;
+    }
+    return x;
+}
+
+function main(): void {
+    const divisor: auto = gcd(84, 30);
+    print(divisor);
+    print(divisor == 6 && gcd(35, 10) == 5);
+}
